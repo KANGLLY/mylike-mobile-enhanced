@@ -39,14 +39,18 @@ test('cancelled short drags and opposite flicks do not advance; malformed prefer
   equal(swipeStep(20, 1200, 800), 0); equal(swipeStep(-50, 900, 800), 0); equal(swipeStep(-50, -900, 800), 1); equal(swipeStep(300, 0, 800), -1);
   deepEqual(parsePreferences('{"rate":100,"auto":true,"clear":false}'), {
     rate: 1, auto: true, clear: false,
+    prefetchComments: false,
+    showHomeTopControls: true,
     danmaku: false, danmakuOpacity: 80, danmakuFontSize: 16, danmakuSpeed: 1, danmakuLines: 6,
     commentTheme: 'dark', bottomOffset: 0, meBottomOffset: 0,
     seekOffset: 0, captionOffset: 0, toolbarOffset: 0,
     detailSeekOffset: 28, detailCaptionOffset: 28, detailToolbarOffset: 28,
     homeRanges: {},
   });
-  deepEqual(parsePreferences('{"seekOffset":-99,"detailSeekOffset":999,"detailCaptionOffset":42,"toolbarOffset":18,"homeRanges":{"all":["2025","2024-02","bad","unknown"],"likes":["2026-13"]}}'), {
+  deepEqual(parsePreferences('{"prefetchComments":true,"showHomeTopControls":false,"seekOffset":-99,"detailSeekOffset":999,"detailCaptionOffset":42,"toolbarOffset":18,"homeRanges":{"all":["2025","2024-02","bad","unknown"],"likes":["2026-13"]}}'), {
     rate: 1, auto: false, clear: false,
+    prefetchComments: true,
+    showHomeTopControls: false,
     danmaku: false, danmakuOpacity: 80, danmakuFontSize: 16, danmakuSpeed: 1, danmakuLines: 6,
     commentTheme: 'dark', bottomOffset: 0, meBottomOffset: 0,
     seekOffset: -20, captionOffset: 0, toolbarOffset: 18,

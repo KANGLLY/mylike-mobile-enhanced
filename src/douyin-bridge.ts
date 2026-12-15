@@ -72,7 +72,7 @@ function firstHttps(value: unknown): string | null {
 // `cid` / `aweme_id` / `cursor` keep every digit instead of losing precision.
 function safeJson(body: string): unknown {
   return JSON.parse(body.replace(
-    /"(?:cid|uid|aweme_id|item_id|comment_id|reply_id|cursor)"\s*:\s*(\d{16,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g,
+    /"(?:cid|uid|aweme_id|item_id|comment_id|reply_id|max_cursor|cursor)"\s*:\s*(\d{16,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g,
     (token, digits: string | undefined) => digits ? token.replace(digits, `"${digits}"`) : token,
   ));
 }

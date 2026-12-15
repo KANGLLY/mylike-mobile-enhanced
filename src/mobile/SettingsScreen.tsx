@@ -58,6 +58,40 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
       <Row title={douyinLoggedIn ? '重新登录' : '登录抖音'} detail={douyinChecking ? '检测中…' : (douyinLoggedIn ? '更换账号或刷新登录状态' : '打开抖音扫码登录')} disabled={douyinChecking} onPress={openDouyinLogin} />
       {douyinLoggedIn && <Row title="退出登录" detail="清除本机抖音登录状态" danger disabled={douyinChecking} onPress={() => { void logoutDouyin(); }} />}
     </Section>
+    <Section title="播放与评论">
+      <Row
+        title="自动预加载评论区"
+        detail={preferences.prefetchComments ? '已开启：翻到视频时后台自动加载评论，打开无需等待' : '已关闭：点击评论按钮时再加载'}
+        onPress={() => { void setPreferences({ prefetchComments: !preferences.prefetchComments }); }}
+      >
+        <Text style={preferences.prefetchComments ? { color: '#ff6f8c', fontWeight: '600' } : { color: '#8a8f9a' }}>
+          {preferences.prefetchComments ? '已开启' : '已关闭'}
+        </Text>
+        <Ionicons
+          name={preferences.prefetchComments ? 'checkmark-circle' : 'ellipse-outline'}
+          size={18}
+          color={preferences.prefetchComments ? '#ff6f8c' : '#8a8f9a'}
+          style={{ marginLeft: 8 }}
+        />
+      </Row>
+      <Row
+        title="主页顶部快捷按钮"
+        detail={preferences.showHomeTopControls
+          ? '已开启：主页顶部显示「范围/已筛选」与「弹幕」按钮；关闭后隐藏，仍可在长按选项中设置'
+          : '已关闭：隐藏主页顶部的「范围/已筛选」与「弹幕」按钮，仍可在长按选项中设置'}
+        onPress={() => { void setPreferences({ showHomeTopControls: !preferences.showHomeTopControls }); }}
+      >
+        <Text style={preferences.showHomeTopControls ? { color: '#ff6f8c', fontWeight: '600' } : { color: '#8a8f9a' }}>
+          {preferences.showHomeTopControls ? '已开启' : '已关闭'}
+        </Text>
+        <Ionicons
+          name={preferences.showHomeTopControls ? 'checkmark-circle' : 'ellipse-outline'}
+          size={18}
+          color={preferences.showHomeTopControls ? '#ff6f8c' : '#8a8f9a'}
+          style={{ marginLeft: 8 }}
+        />
+      </Row>
+    </Section>
     <Section title="外观">
       <Row title="评论区背景" detail={preferences.commentTheme === 'light' ? '浅色（白天模式）' : '深色（夜间模式）'} onPress={() => { void setPreferences({ commentTheme: preferences.commentTheme === 'light' ? 'dark' : 'light' }); }}>
         <Text style={ui.text}>{preferences.commentTheme === 'light' ? '浅色' : '深色'}</Text>

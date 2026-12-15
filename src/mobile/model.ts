@@ -10,6 +10,8 @@ export type Session = { ids: string[]; index: number; mode: 'ordered' | 'shuffle
 export type CommentTheme = 'dark' | 'light';
 export type Preferences = {
   auto: boolean; rate: number; clear: boolean;
+  prefetchComments: boolean;
+  showHomeTopControls: boolean;
   danmaku: boolean; danmakuOpacity: number; danmakuFontSize: number; danmakuSpeed: number; danmakuLines: number;
   commentTheme: CommentTheme;
   bottomOffset: number; meBottomOffset: number;
@@ -19,6 +21,8 @@ export type Preferences = {
 };
 export const defaultPreferences: Preferences = {
   auto: false, rate: 1, clear: false,
+  prefetchComments: false,
+  showHomeTopControls: true,
   danmaku: false, danmakuOpacity: 80, danmakuFontSize: 16, danmakuSpeed: 1, danmakuLines: 6,
   commentTheme: 'dark',
   bottomOffset: 0, meBottomOffset: 0,
@@ -127,7 +131,10 @@ export function parsePreferences(value: string | null): Preferences {
       return Math.min(max, Math.max(min, n));
     };
     return {
-      auto: p.auto === true, clear: p.clear === true, danmaku: p.danmaku === true,
+      auto: p.auto === true, clear: p.clear === true,
+      prefetchComments: p.prefetchComments === true,
+      showHomeTopControls: p.showHomeTopControls !== false,
+      danmaku: p.danmaku === true,
       danmakuOpacity: Math.round(num(p.danmakuOpacity, 20, 100, 80)),
       danmakuFontSize: Math.round(num(p.danmakuFontSize, 12, 22, 16)),
       danmakuSpeed: Math.round(num(p.danmakuSpeed, 0.5, 2, 1) * 10) / 10,

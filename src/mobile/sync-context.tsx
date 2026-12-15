@@ -10,7 +10,7 @@ import {
   type SyncProgress,
   type SyncTarget,
 } from './sync-library';
-import { hydrateSyncLog, readSyncLogText } from './sync-log';
+import { appendSyncLog, hydrateSyncLog, readSyncLogText } from './sync-log';
 
 // A single, app-wide update task. It lives above the navigator so leaving the
 // More/Settings screen keeps the likes/favourites capture running in the
@@ -120,6 +120,13 @@ export function SyncProvider({ children }: { children: ReactNode }) {
             favorites: prevCheckpoints.favorites?.resumeCursor ?? null,
           },
           previousCheckpoint: prevCheckpoints,
+          onBatchSaved: async cp => {
+            try {
+              await store.writeState(CHECKPOINT_KEY[cp.kind], cp);
+            } catch {
+              appendSyncLog(`checkpoint_write_failed[${cp.kind}] page=${cp.diagnostic.pages}`);
+            }
+          },
           onCheckpoint: async (cp) => {
             latestCheckpoints[cp.kind] = cp;
             await saveCheckpoint(cp);

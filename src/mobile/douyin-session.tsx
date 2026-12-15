@@ -8,17 +8,18 @@
 // Normally it is parked at 2x2 in a corner (invisible, non-interactive). When the
 // user taps "登录" it expands full-screen over the app so they can scan; the same
 // native instance is reused, so the session is never rebuilt.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Modal, Pressable, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import { findNodeHandle, Modal, Platform, Pressable, StatusBar, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import {
   buildBridgeScript, CommentReadError, parseBridgeMessage, parseSelf, parseVideoList,
   type BridgeOperation, type BridgeResult,
 } from '../douyin-bridge';
-import { clearWebViewCookies } from './home-icon';
+import { clearWebViewCookies, setCaptureImagesBlocked } from './home-icon';
 import type { CaptureBatchResult, CaptureOptions, CapturePage as SyncCapturePage, SyncEngine, SyncStopReason } from './sync-library';
 import { appendSyncLog, sanitizeBodyPreview } from './sync-log';
+import { compactListScript, listLayoutScript, scrollLoopScript } from './sync-webview';
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36';
@@ -35,7 +36,15 @@ const FINGERPRINT = `(function(){try{Object.defineProperty(navigator,'platform',
 const LIKES_URL = 'https://www.douyin.com/user/self?showTab=like';
 const FAVORITES_URL = 'https://www.douyin.com/user/self?showTab=favorite_collection';
 const CAPTURE_HOOK = `(function(){try{
-function send(o){try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}catch(e){}}
+${compactListScript}
+function send(o){
+  if(o.__mylikeCap && o.status === 200 && o.body) {
+    var compact = compactList(o.body);
+    if(compact !== o.body) window.__mylikeLastListAt = Date.now();
+    o.body = compact;
+  }
+  try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}catch(e){}
+}
 function logCap(op,msg){send({__mylikeLog:true,op:op||'',msg:String(msg||'')});}
 function opOf(u){try{if(!u)return '';if(u.indexOf('/aweme/v1/web/aweme/favorite/')>=0)return 'likes';if(u.indexOf('/aweme/v1/web/aweme/listcollection/')>=0)return 'favorites';}catch(e){}return '';}
 function readHeaders(h){var out={};if(!h)return out;try{if(typeof h.forEach==='function'){h.forEach(function(v,k){out[k]=v;});return out;}}catch(e){}try{if(Array.isArray(h)){for(var i=0;i<h.length;i++){if(h[i]&&h[i].length>=2)out[h[i][0]]=h[i][1];}return out;}}catch(e){}try{var ks=Object.keys(h);for(var j=0;j<ks.length;j++){out[ks[j]]=h[ks[j]];}}catch(e){}return out;}
@@ -55,6 +64,7 @@ window.__mylikeResumeScroll=function(){if(window.__mylikeScrollCtrl)window.__myl
 window.__mylikeFetchPage=function(reqId,cursor,altTransport){try{var tpl=window.__mylikeTpl;if(!tpl){logCap('','direct_no_tpl reqId='+reqId);send({__mylikeCap:true,op:'',status:0,body:'',reqId:String(reqId),cursor:String(cursor),engine:'direct',error:'NO_TEMPLATE'});return;}var tr=altTransport?(tpl.transport==='fetch'?'xhr':'fetch'):(tpl.transport||'xhr');var curStr=String(cursor);var reqStr=String(reqId);logCap(tpl.op,'direct_send reqId='+reqStr+' cur='+curStr+' tr='+tr+(altTransport?'(alt)':''));var u=new URL(tpl.url,location.origin);u.searchParams.delete('a_bogus');u.searchParams.delete('X-Bogus');u.searchParams.delete('x-bogus');if(tpl.op==='likes'){u.searchParams.set('max_cursor',curStr);}else{if(u.searchParams.has('cursor')||(tpl.method||'GET').toUpperCase()==='GET'){u.searchParams.set('cursor',curStr);}}var body=tpl.body||'';if(body){try{if(body.charAt(0)==='{'){var obj=JSON.parse(body);if('cursor' in obj)obj.cursor=Number(cursor)||cursor;body=JSON.stringify(obj);}else{var bp=new URLSearchParams(body);bp.set('cursor',curStr);body=bp.toString();}}catch(e){}}var hdrs={};var ks=Object.keys(tpl.headers||{});for(var i=0;i<ks.length;i++){var k=ks[i];var lk=String(k).toLowerCase();if(lk.indexOf('bd-ticket-guard')===0||lk==='x-bogus'||lk==='content-length'||lk==='host'||lk==='cookie'||lk==='user-agent'||lk==='referer'||lk==='origin')continue;hdrs[k]=tpl.headers[k];}window.__mylikePendingDirect[curStr]=reqStr;if(tr==='xhr'){var xhr=new XMLHttpRequest();xhr.withCredentials=true;xhr.timeout=9000;xhr.onreadystatechange=function(){if(xhr.readyState!==4)return;if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];var txt='';try{txt=typeof xhr.responseText==='string'?xhr.responseText:'';}catch(e){}if(xhr.status===0&&!txt)return;if(markReported(reqStr)){logCap(tpl.op,'outer_xhr_end reqId='+reqStr+' status='+xhr.status+' len='+txt.length);send({__mylikeCap:true,op:tpl.op,status:xhr.status,body:txt,reqId:reqStr,cursor:curStr,engine:'direct',error:xhr.status===0?'OUTER_XHR_STATUS_0':''});}};xhr.onerror=function(){if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];if(markReported(reqStr)){logCap(tpl.op,'outer_xhr_err reqId='+reqStr);send({__mylikeCap:true,op:tpl.op,status:0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:'OUTER_XHR_ERROR'});}};xhr.onabort=function(){if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];if(markReported(reqStr)){logCap(tpl.op,'outer_xhr_abort reqId='+reqStr);send({__mylikeCap:true,op:tpl.op,status:0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:'OUTER_XHR_ABORT'});}};xhr.ontimeout=function(){if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];if(markReported(reqStr)){logCap(tpl.op,'outer_xhr_timeout reqId='+reqStr);send({__mylikeCap:true,op:tpl.op,status:0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:'OUTER_XHR_TIMEOUT'});}};xhr.open(tpl.method||'GET',u.toString(),true);var hks=Object.keys(hdrs);for(var j=0;j<hks.length;j++){try{xhr.setRequestHeader(hks[j],hdrs[hks[j]]);}catch(e){}}xhr.send(body||null);}else{var opts={method:tpl.method||'GET',credentials:'include',headers:hdrs};if(body&&String(tpl.method||'GET').toUpperCase()!=='GET')opts.body=body;window.fetch(u.toString(),opts).then(function(resp){if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];try{resp.clone().text().then(function(t){if(markReported(reqStr)){logCap(tpl.op,'outer_fetch_end reqId='+reqStr+' status='+resp.status+' len='+t.length);send({__mylikeCap:true,op:tpl.op,status:resp.status,body:t,reqId:reqStr,cursor:curStr,engine:'direct'});}}).catch(function(re){if(markReported(reqStr)){logCap(tpl.op,'outer_fetch_read_err reqId='+reqStr);send({__mylikeCap:true,op:tpl.op,status:resp.status||0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:'OUTER_READ_ERROR:'+String((re&&re.message)||re||'')});}});}catch(e){if(markReported(reqStr)){send({__mylikeCap:true,op:tpl.op,status:resp.status||0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:'OUTER_CLONE_ERROR'});}}}).catch(function(err){if(window.__mylikePendingDirect[curStr]===reqStr)delete window.__mylikePendingDirect[curStr];if(markReported(reqStr)){var em=String((err&&err.message)||err||'OUTER_FETCH_REJECT');logCap(tpl.op,'outer_fetch_err reqId='+reqStr+' err='+em);send({__mylikeCap:true,op:tpl.op,status:0,body:'',reqId:reqStr,cursor:curStr,engine:'direct',error:em});}});}}catch(e){delete window.__mylikePendingDirect[String(cursor)];if(markReported(String(reqId)))send({__mylikeCap:true,op:(window.__mylikeTpl&&window.__mylikeTpl.op)||'',status:0,body:'',reqId:String(reqId),cursor:String(cursor),engine:'direct',error:String((e&&e.message)||e||'DIRECT_ERROR')});}};
 }catch(e){}})();true;`;
 const captureScroll = (max: number, opKind: 'likes' | 'favorites', initialPaused: boolean) => `(function(){
+if(typeof window.__mylikeCleanupScroll==='function'){try{window.__mylikeCleanupScroll();}catch(e){}}
 function opOf(u){try{if(!u)return '';if(u.indexOf('/aweme/v1/web/aweme/favorite/')>=0)return 'likes';if(u.indexOf('/aweme/v1/web/aweme/listcollection/')>=0)return 'favorites';}catch(e){}return '';}
 function logCap(msg){try{window.ReactNativeWebView.postMessage(JSON.stringify({__mylikeLog:true,op:'${opKind}',msg:String(msg||'')}));}catch(e){}}
 function rewriteUrl(u,target){try{var nu=new URL(u,location.origin);if(opOf(u)==='likes'){nu.searchParams.set('max_cursor',target);}else if(nu.searchParams.has('cursor')){nu.searchParams.set('cursor',target);}return nu.toString();}catch(e){return u;}}
@@ -74,8 +84,20 @@ window.__mylikeArmResumeRewrite=function(target){
   window.__mylikeRewriteTarget=String(target||'');
   logCap('arm_rewrite target='+window.__mylikeRewriteTarget);
 };
+${listLayoutScript}
 window.__mylikeProbe=function(){try{
-  var txt='';try{var rawTxt=(document.body&&document.body.innerText)||'';txt=rawTxt.length>2000?(rawTxt.slice(0,500)+' '+rawTxt.slice(-1500)):rawTxt;}catch(e){}
+  var txt='';
+  var elapsed=Date.now()-window.__mylikeLastListAt;
+  if(document.body && (!window.__mylikeLastListAt || elapsed>2000)){
+    try{
+      if(!window.__mylikeLastListAt || elapsed>8000){
+        var rawTxt=document.body.innerText||'';
+        txt=rawTxt.length>2000?(rawTxt.slice(0,500)+' '+rawTxt.slice(-1500)):rawTxt;
+      }else{
+        txt=pageEdge(document.body,false,500)+' '+pageEdge(document.body,true,1500);
+      }
+    }catch(e){}
+  }
   var hay=String(location.href||'')+' '+String(document.title||'')+' '+txt;
   var visVerify=false;
   try{
@@ -94,14 +116,7 @@ window.__mylikeProbe=function(){try{
   var needLogin=/扫码登录|请先登录|login/i.test(String(document.title||''))&&!window.__mylikeTpl;
   window.ReactNativeWebView.postMessage(JSON.stringify({__mylikeDiag:true,op:'${opKind}',href:String(location.href||''),title:String(document.title||''),readyState:String(document.readyState||''),hasTpl:Boolean(window.__mylikeTpl),verify:hasVerify,needLogin:needLogin}));
 }catch(e){}};
-var ctrl=window.__mylikeScrollCtrl={paused:${initialPaused ? 'true' : 'false'},n:0,tick:0,box:null};
-function findBox(){if(ctrl.box&&ctrl.box.isConnected&&ctrl.box.scrollHeight>ctrl.box.clientHeight+100)return ctrl.box;var els=document.querySelectorAll('div');var best=null,bh=0;for(var i=0;i<els.length;i++){var el=els[i];if(el.scrollHeight>el.clientHeight+100&&el.clientHeight>300&&el.scrollHeight>bh){bh=el.scrollHeight;best=el;}}ctrl.box=best;return best;}
-function pruneDom(){try{var imgs=document.querySelectorAll('img');for(var i=0;i<imgs.length;i++){var img=imgs[i];if(img.dataset&&img.dataset.mylikePruned)continue;var r=img.getBoundingClientRect();if(r.bottom<-800){if(img.dataset)img.dataset.mylikePruned='1';img.removeAttribute('src');img.removeAttribute('srcset');}}var vids=document.querySelectorAll('video');for(var j=0;j<vids.length;j++){var v=vids[j];if(v.dataset&&v.dataset.mylikePruned)continue;var vr=v.getBoundingClientRect();if(vr.bottom<-800){if(v.dataset)v.dataset.mylikePruned='1';try{v.pause();}catch(e){}v.removeAttribute('src');try{v.load();}catch(e){}}}}catch(e){}}
-function push(){if(ctrl.paused)return;try{window.scrollTo(0,1e9);}catch(e){}try{document.documentElement.scrollTop=1e9;document.body.scrollTop=1e9;}catch(e){}try{var box=findBox();if(box){box.scrollTop=box.scrollHeight;}}catch(e){}if(++ctrl.tick%3===0)pruneDom();}
-var diagIv=setInterval(function(){window.__mylikeProbe();},1500);
-setTimeout(function(){window.__mylikeProbe();},700);
-var iv=setInterval(function(){if(ctrl.paused)return;push();if(++ctrl.n>${max}){clearInterval(iv);clearInterval(diagIv);try{window.ReactNativeWebView.postMessage(JSON.stringify({__mylikeScrollEnd:true,op:'${opKind}'}));}catch(e){}}},1000);
-push();
+${scrollLoopScript({ opKind, max, initialPaused })}
 })();true;`;
 
 export type CapturePage = SyncCapturePage;
@@ -153,6 +168,8 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
   const insets = useSafeAreaInsets();
   const webRef = useRef<any>(null);
   const capWebRef = useRef<any>(null);
+  const captureHost = useRef<ComponentRef<typeof View>>(null);
+  const [listLoaded, setListLoaded] = useState(false);
   const pending = useRef(new Map<string, Pending>());
   const sequence = useRef(0);
   const ready = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
@@ -172,11 +189,13 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
     kind: 'likes' | 'favorites';
     mode: NonNullable<CaptureOptions['mode']>;
     resumeCursor: string | null;
-    pages: CapturePage[];
+    pageCount: number;
+    bufferedPages: CapturePage[];
     seen: Set<string>;
     done: boolean;
-    onPage?: (page: CapturePage) => void;
+    onPage?: CaptureOptions['onPage'];
     maxScrolls: number;
+    maxSegmentPages: number;
     idleTimeoutMs: number;
     stop?: () => boolean;
     startedAt: number;
@@ -213,13 +232,45 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
   const capFinish = useRef<((reason?: SyncStopReason, detail?: string) => void) | null>(null);
   const capFallback = useRef<((state: CapState, note: string) => void) | null>(null);
 
+  // Do not load every thumbnail in a hidden Android WebView. Let the first
+  // page render normally and restore images when the user opens the page.
+  useEffect(() => {
+    if (!capture || !listLoaded || Platform.OS !== 'android') return;
+    const tag = findNodeHandle(captureHost.current);
+    if (tag == null) return;
+    const blocked = !verifyVisible;
+    void setCaptureImagesBlocked(tag, blocked).then(ok => {
+      appendSyncLog(`capture_images[${capture.kind}] blocked=${blocked} applied=${ok}`);
+    });
+  }, [capture, listLoaded, verifyVisible]);
+
+  const bridgeGone = useCallback(() => {
+    // Android can terminate the renderer shared by both WebViews. Discard
+    // the dead view so the next login check doesn't wait on a stale bridge.
+    ready.current?.resolve();
+    ready.current = null;
+    for (const entry of pending.current.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new CommentReadError('bridge', '网页渲染进程已退出，请重试。'));
+    }
+    pending.current.clear();
+    mountedRef.current = loginVisible;
+    setMounted(loginVisible);
+    setResetKey(key => key + 1);
+  }, [loginVisible]);
+
+  const captureGone = useCallback(() => {
+    if (capture?.nonce !== capSeq.current || !capRef.current) return;
+    capFinish.current?.('renderer_gone');
+  }, [capture]);
+
   const ensureBridge = useCallback((): Promise<void> => {
     if (!ready.current) {
       let resolve!: () => void;
       const promise = new Promise<void>(done => { resolve = done; });
       ready.current = { promise, resolve };
       // Never let a stalled page load block every request forever.
-      setTimeout(() => ready.current?.resolve(), 20_000);
+      setTimeout(resolve, 20_000);
     }
     if (!mountedRef.current) { mountedRef.current = true; setMounted(true); }
     return ready.current.promise;
@@ -429,6 +480,7 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
     let parseErr: unknown = null;
     try {
       parsed = parseVideoList(body, reqCursor, status);
+      if (state.pageCount === 0 && parsed.hasMore) setListLoaded(true);
       state.lastStatusCode = '0';
       appendSyncLog(`cap_ok[${state.kind}]: direct=${isDirect ? reqId : '0'} rw=${rewrittenResume ? '1' : '0'} reqCur=${reqCursor} status=${status} items=${parsed.items.length} hasMore=${parsed.hasMore ? '1' : '0'} next=${parsed.nextCursor ?? '-'}`);
     } catch (err) {
@@ -504,14 +556,16 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
       state.resumeJumpVerified = true;
     }
 
-    const key = `${status}|${body.length}|${body.slice(0, 48)}`;
-    if (state.seen.has(key)) {
+    // Similar-sized JSON responses often have identical headers. Compare the
+    // actual page IDs, and never keep a slice of a large response alive.
+    const key = parsed && `${reqCursor}|${parsed.nextCursor}|${parsed.items.map(item => item.id).join(',')}`;
+    if (key && state.seen.has(key)) {
       if (isDirect && parsed?.hasMore && parsed.nextCursor && parsed.nextCursor !== reqCursor) {
         sendDirectPage(state, parsed.nextCursor, 320, state.pendingAltTransport);
       }
       return;
     }
-    state.seen.add(key);
+    if (key) state.seen.add(key);
 
     const engineTag: 'direct' | 'scroll' = isDirect ? 'direct' : 'scroll';
     if (isDirect) { state.usedDirect = true; state.directSuccessPages += 1; state.directRetries = 0; }
@@ -526,12 +580,27 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
     }
 
     const page: CapturePage = { status, body, cursor: reqCursor, engine: engineTag };
-    state.pages.push(page);
-    try { state.onPage?.(page); } catch { /* progress callback must never break capture */ }
+    state.pageCount += 1;
+    if (state.onPage) {
+      try { state.onPage(page, parsed ?? undefined); } catch { /* progress callback must never break capture */ }
+    } else {
+      state.bufferedPages.push(page);
+    }
 
     if (state.stop?.()) { capFinish.current?.('cancelled'); return; }
-    if (state.mode === 'top' && state.pages.length >= 4) { capFinish.current?.('top_done'); return; }
+    if (state.mode === 'top' && state.pageCount >= 4) { capFinish.current?.('top_done'); return; }
     if (parsed && !parsed.hasMore) { capFinish.current?.('completed'); return; }
+    // Rotate only while scroll/mixed capture is growing the DOM. Pure direct
+    // pagination keeps a single tiny page and never needs a memory release.
+    if (
+      !isDirect && state.maxSegmentPages > 0
+      && state.pageCount >= state.maxSegmentPages
+      && parsed?.hasMore && parsed.nextCursor && !state.verifyOpen
+    ) {
+      appendSyncLog(`segment_rotate[${state.kind}]: pages=${state.pageCount} next=${parsed.nextCursor}`);
+      capFinish.current?.('segment_rotate');
+      return;
+    }
 
     // Switch to direct cursor pagination right after Page 1 captures the live template.
     if (!isDirect && state.mode !== 'top' && !state.directTried) {
@@ -554,6 +623,13 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    // Nudge the scroll loop right after a successful scroll response so it does
+    // not sit idle until the next 1s timer tick. The page-side helper keeps a
+    // minimum gap between actual pushes, so request rate is not spammed.
+    if (!isDirect && parsed) {
+      try { capWebRef.current?.injectJavaScript('window.__mylikePushSoon&&window.__mylikePushSoon();true;'); } catch {}
+    }
+
     if (capIdle.current) clearTimeout(capIdle.current);
     capIdle.current = setTimeout(() => { capFinish.current?.('idle_timeout'); }, state.idleTimeoutMs);
   }, [fallBackFromFirstDirect, sendDirectPage]);
@@ -570,11 +646,13 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
         kind,
         mode,
         resumeCursor,
-        pages: [],
+        pageCount: 0,
+        bufferedPages: [],
         seen: new Set<string>(),
         done: false,
         onPage: options?.onPage,
         maxScrolls,
+        maxSegmentPages: Math.max(0, options?.maxSegmentPages ?? 0),
         idleTimeoutMs,
         stop: options?.stop,
         startedAt: Date.now(),
@@ -617,18 +695,19 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
         capFinish.current = null;
         if (capRef.current === state) capRef.current = null;
         setVerifyVisible(false);
+        setListLoaded(false);
         setCapture(null);
         const engine: SyncEngine = state.usedDirect && state.usedScroll ? 'mixed' : state.usedDirect ? 'direct' : 'scroll';
-        const effectiveReason: SyncStopReason = reason === 'idle_timeout' && state.sawCaptcha && state.pages.length === 0 ? 'captcha' : reason;
-        const notes = [detail || state.lastDetail, state.directFailNote, state.pages.length === 0 ? state.lastDiagNote : ''].filter(Boolean);
+        const effectiveReason: SyncStopReason = reason === 'idle_timeout' && state.sawCaptcha && state.pageCount === 0 ? 'captcha' : reason;
+        const notes = [detail || state.lastDetail, state.directFailNote, state.pageCount === 0 ? state.lastDiagNote : ''].filter(Boolean);
         const finalNextCursor = state.lastHasMore === false ? null : state.lastCursor;
-        appendSyncLog(`capture_finish[${kind}]: reason=${effectiveReason} engine=${engine} pages=${state.pages.length} hasMore=${String(state.lastHasMore)} next=${finalNextCursor ?? 'null'} detail=${notes.join('；')}`);
+        appendSyncLog(`capture_finish[${kind}]: reason=${effectiveReason} engine=${engine} pages=${state.pageCount} hasMore=${String(state.lastHasMore)} next=${finalNextCursor ?? 'null'} detail=${notes.join('；')}`);
         resolve({
-          pages: state.pages.slice(),
+          pages: state.bufferedPages,
           diagnostic: {
             reason: effectiveReason,
             engine,
-            pages: state.pages.length,
+            pages: state.pageCount,
             hasMore: state.lastHasMore,
             nextCursor: finalNextCursor,
             lastStatus: state.lastStatus,
@@ -751,6 +830,8 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
         userAgent={DESKTOP_UA}
         injectedJavaScriptBeforeContentLoaded={FINGERPRINT}
         onMessage={onMessage}
+        onRenderProcessGone={bridgeGone}
+        onContentProcessDidTerminate={bridgeGone}
         onLoadEnd={() => ready.current?.resolve()}
         javaScriptEnabled
         domStorageEnabled
@@ -772,7 +853,7 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
         <Text style={styles.loginHint}>用抖音 App 扫码登录（桌面版会显示二维码）。登录成功后本页会自动关闭。{(loginDebug || loginError) ? `\n${loginDebug}${loginError ? `\n${loginError}` : ''}` : ''}</Text>
       </View>}
     </View>}
-    {capture && <View key={`cap-${capture.nonce}`} style={verifyVisible ? styles.overlay : styles.captureHidden} pointerEvents={verifyVisible ? 'auto' : 'none'} accessibilityElementsHidden={!verifyVisible} importantForAccessibility={verifyVisible ? 'auto' : 'no-hide-descendants'}>
+    {capture && <View ref={captureHost} collapsable={false} key={`cap-${capture.nonce}`} style={verifyVisible ? styles.overlay : styles.captureHidden} pointerEvents={verifyVisible ? 'auto' : 'none'} accessibilityElementsHidden={!verifyVisible} importantForAccessibility={verifyVisible ? 'auto' : 'no-hide-descendants'}>
       <WebView
         ref={capWebRef}
         source={{ uri: capture.kind === 'likes' ? LIKES_URL : FAVORITES_URL }}
@@ -783,9 +864,9 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
           const st = capRef.current;
           if (!st || st.done) return;
           st.loadEnded = true;
-          appendSyncLog(`wv_load_end[${st.kind}]: pages=${st.pages.length} pending=${st.pendingReqId || '-'}`);
+          appendSyncLog(`wv_load_end[${st.kind}]: pages=${st.pageCount} pending=${st.pendingReqId || '-'}`);
           try { capWebRef.current?.injectJavaScript('window.__mylikeProbe&&window.__mylikeProbe();true;'); } catch {}
-          if (st.pages.length === 0 && !st.sawCaptcha && !st.pendingReqId) {
+          if (st.pageCount === 0 && !st.sawCaptcha && !st.pendingReqId) {
             if (capIdle.current) clearTimeout(capIdle.current);
             capIdle.current = setTimeout(() => { capFinish.current?.('idle_timeout'); }, st.idleTimeoutMs);
           }
@@ -806,6 +887,8 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
           }
         }}
         onMessage={onCaptureMessage}
+        onRenderProcessGone={captureGone}
+        onContentProcessDidTerminate={captureGone}
         javaScriptEnabled
         domStorageEnabled
         sharedCookiesEnabled

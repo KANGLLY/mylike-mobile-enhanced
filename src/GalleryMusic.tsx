@@ -17,9 +17,22 @@ export function GalleryMusic({ candidates, enabled, stopMusic, onUnavailable }: 
   onUnavailable: () => void;
 }) {
   const [index, setIndex] = useState(0);
+  const candidatesKey = candidates.join('\n');
+
+  useEffect(() => {
+    setIndex(0);
+  }, [candidatesKey]);
+
+  // Allow another clean pass if playback is re-enabled after all candidates timed out once.
+  useEffect(() => {
+    if (enabled && candidates.length > 0 && index >= candidates.length) {
+      setIndex(0);
+    }
+  }, [enabled, candidates.length, index]);
+
   const uri = candidates[index];
   if (!uri) return null;
-  return <Track key={uri} uri={uri} enabled={enabled} stopMusic={stopMusic} onFailure={() => {
+  return <Track key={`${index}:${uri}`} uri={uri} enabled={enabled} stopMusic={stopMusic} onFailure={() => {
     if (index === candidates.length - 1) onUnavailable();
     setIndex((current) => current === index ? current + 1 : current);
   }} />;
@@ -61,6 +74,18 @@ function Track({ uri, enabled, stopMusic, onFailure }: MusicProps & { uri: strin
     return () => subscription.remove();
   }, [player]);
 
+  const playAudio = () => {
+    player.loop = true;
+    player.muted = false;
+    return setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: false,
+      interruptionMode: 'mixWithOthers',
+    }).then(() => {
+      if (wanted.current) player.play();
+    });
+  };
+
   useEffect(() => {
     wanted.current = shouldPlay && appIsForeground();
     if (!wanted.current) {
@@ -68,14 +93,29 @@ function Track({ uri, enabled, stopMusic, onFailure }: MusicProps & { uri: strin
       return;
     }
     let active = true;
-    player.loop = true;
-    void setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: false }).then(() => {
-      if (active && wanted.current) player.play();
-    }).catch(() => {
+    void playAudio().catch(() => {
       if (active && wanted.current) failure.current();
     });
     return () => { active = false; };
   }, [shouldPlay, player]);
+
+  // Recover from Android audio focus handoff races (e.g. previous Video tearing down
+  // right after mount, or player loading asynchronously before initial play() settled).
+  useEffect(() => {
+    if (!shouldPlay || status.error || status.playing) return;
+    let active = true;
+    const nudge = () => {
+      if (!active || !wanted.current || !appIsForeground()) return;
+      void playAudio().catch(() => {});
+    };
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    if (status.isLoaded) nudge();
+    timers.push(setTimeout(nudge, 300), setTimeout(nudge, 950), setTimeout(nudge, 2400));
+    return () => {
+      active = false;
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, [shouldPlay, player, status.isLoaded, status.playing, status.error]);
 
   useEffect(() => {
     if (!shouldPlay) return;

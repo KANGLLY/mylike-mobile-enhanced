@@ -1,17 +1,45 @@
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, createContext } from 'react';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { ActivityIndicator, Alert, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Image, LayoutAnimation, Modal, Platform, Pressable, StyleSheet, Text, UIManager, View } from 'react-native';
 import { GestureDetector, GestureStateManager, useNativeGesture, usePanGesture, useSimultaneousGestures } from 'react-native-gesture-handler';
-import Animated, { cancelAnimation, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, { cancelAnimation, Easing, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 import { mediaHeaders } from './douyin';
 import { loadEmojiMap } from './douyin-emoji';
 import { parseCommentList, type FullComment } from './douyin-bridge';
+import { createCommentCacheStore, mergeUniqueComments, type ReplyState, type SheetCache } from './comment-cache';
 import { cachedGuestComments, fetchGuestCommentPreview, type GuestComment, type GuestCommentPreview } from './guest-comments';
 import { useDouyinSession } from './mobile/douyin-session';
 import { saveImageUrl } from './mobile/save-media';
 import { useMobile } from './mobile/context';
+
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
+
+const REPLY_LAYOUT_ANIMATION = {
+  duration: 200,
+  update: { type: LayoutAnimation.Types.easeInEaseOut },
+  create: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
+  delete: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
+};
+
+function animateRepliesLayout() {
+  try { LayoutAnimation.configureNext(REPLY_LAYOUT_ANIMATION); } catch { /* layout animation is best-effort */ }
+}
+
+// Lightweight Douyin-style ring spinner running entirely on the UI thread, so
+// reply fetches show immediate feedback without JS re-renders per frame.
+function ReplySpinner({ color, trackColor, size = 13 }: { color: string; trackColor: string; size?: number }) {
+  const rotation = useSharedValue(0);
+  useEffect(() => {
+    rotation.value = withRepeat(withTiming(360, { duration: 720, easing: Easing.linear }), -1, false);
+    return () => cancelAnimation(rotation);
+  }, [rotation]);
+  const spinnerStyle = useAnimatedStyle(() => ({ transform: [{ rotate: `${rotation.value}deg` }] }));
+  return <Animated.View style={[{ width: size, height: size, borderRadius: size / 2, borderWidth: 1.6, borderColor: trackColor, borderTopColor: color, borderRightColor: color }, spinnerStyle]} />;
+}
 
 function formatLikes(value: number): string {
   return value >= 10000 ? `${(value / 10000).toFixed(1)}万` : String(value);
@@ -42,30 +70,28 @@ function RichText({ text, style, numberOfLines, selectable }: { text: string; st
 // Two palettes for the comment sheet. The dark one is the original Douyin-like
 // look; the light one is a daytime variant the user can pick in Settings.
 const darkColors = {
-  sheetBg: '#0b0b0d', border: '#1e1e22', grip: '#333338',
+  sheetBg: '#18181b', border: '#2a2a2f', grip: '#484850',
   title: '#f2f2f5', closeText: '#9a9aa0',
-  noticeBg: '#151310', noticeText: '#b99a5a',
-  noticeFullBg: '#0f1512', noticeFullText: '#6fbf8f',
-  debugBg: '#121316', debugText: '#7a7a82',
+  noticeBg: '#23201b', noticeText: '#b99a5a',
+  debugBg: '#202024', debugText: '#7a7a82',
   loginCta: '#ff4d5e',
-  replyEmpty: '#7a7a82', footerAction: '#9a9a9a', avatarBg: '#242429',
+  replyEmpty: '#7a7a82', footerAction: '#9a9a9a', avatarBg: '#2c2c32',
   name: '#8b8b93', text: '#e9e9ec', meta: '#7a7a82', metaDot: '#5a5a62',
   reply: '#9a9a9a', likeCount: '#8b8b93', likes: '#9a9a9a',
-  attachBg: '#242429', footer: '#6f6f78', retry: '#ff4d5e',
-  icon: '#9a9a9a', iconFaint: '#55555c', spinner: '#888888', green: '#3ddc84',
+  attachBg: '#2c2c32', footer: '#6f6f78', retry: '#ff4d5e',
+  icon: '#9a9a9a', iconFaint: '#55555c', spinner: '#888888',
 };
 const lightColors = {
   sheetBg: '#ffffff', border: '#e6e6ea', grip: '#cfcfd4',
   title: '#17171a', closeText: '#8a8a90',
   noticeBg: '#fff6e6', noticeText: '#8a6a2f',
-  noticeFullBg: '#e9f7ef', noticeFullText: '#2f8a5b',
   debugBg: '#f2f2f5', debugText: '#8a8a90',
   loginCta: '#e5344f',
   replyEmpty: '#8a8a90', footerAction: '#6a6a72', avatarBg: '#e8e8ee',
   name: '#5a5a62', text: '#1a1a1c', meta: '#8a8a90', metaDot: '#b5b5bc',
   reply: '#7a7a82', likeCount: '#5a5a62', likes: '#8a8a90',
   attachBg: '#e8e8ee', footer: '#9a9aa0', retry: '#e5344f',
-  icon: '#8a8a90', iconFaint: '#c2c2c8', spinner: '#999999', green: '#2f8a5b',
+  icon: '#8a8a90', iconFaint: '#c2c2c8', spinner: '#999999',
 };
 
 function makeStyles(c: typeof darkColors) {
@@ -74,7 +100,6 @@ function makeStyles(c: typeof darkColors) {
     header: { height: 56, alignItems: 'center', justifyContent: 'center' }, grip: { width: 32, height: 3, borderRadius: 2, backgroundColor: c.grip, position: 'absolute', top: 8 },
     title: { color: c.title, fontWeight: '600', fontSize: 14 }, close: { position: 'absolute', right: 20, top: 14 }, closeText: { color: c.closeText, fontSize: 25 },
     notice: { backgroundColor: c.noticeBg, paddingHorizontal: 14, paddingVertical: 9, flexDirection: 'row', alignItems: 'center', gap: 10 }, noticeText: { color: c.noticeText, fontSize: 11, flex: 1 },
-    noticeFull: { backgroundColor: c.noticeFullBg, paddingHorizontal: 14, paddingVertical: 9, flexDirection: 'row', alignItems: 'center', gap: 10 }, noticeFullText: { color: c.noticeFullText, fontSize: 11, flex: 1 },
     debug: { color: c.debugText, fontSize: 10, paddingHorizontal: 14, paddingBottom: 6, backgroundColor: c.debugBg },
     loginCta: { color: c.loginCta, fontSize: 12, fontWeight: '600' },
     list: { padding: 14 }, loading: { padding: 28 }, error: { padding: 16, gap: 9, alignItems: 'center' }, more: { padding: 14, alignItems: 'center' },
@@ -122,8 +147,8 @@ const GuestCommentRow = memo(function GuestCommentRow({ item }: { item: GuestCom
   </View>;
 });
 
-const FullCommentRow = memo(function FullCommentRow({ item, depth, repliesOpen, onToggleReplies, loadingReplies, onPreview }: {
-  item: FullComment; depth: number; repliesOpen?: boolean; onToggleReplies?: () => void; loadingReplies?: boolean; onPreview?: (url: string) => void;
+const FullCommentRow = memo(function FullCommentRow({ item, depth, repliesOpen, onToggleReplies, loadingReplies, initialLoading, onPreview }: {
+  item: FullComment; depth: number; repliesOpen?: boolean; onToggleReplies?: () => void; loadingReplies?: boolean; initialLoading?: boolean; onPreview?: (url: string) => void;
 }) {
   const { styles, C } = useCommentTheme();
   const [failed, setFailed] = useState(false); const [expanded, setExpanded] = useState(false);
@@ -141,7 +166,9 @@ const FullCommentRow = memo(function FullCommentRow({ item, depth, repliesOpen, 
         {depth === 0 && <Text style={styles.metaDot}>·</Text>}
         {depth === 0 && <Text style={styles.reply}>回复</Text>}
       </View>
-      {item.replyCount > 0 && depth === 0 && onToggleReplies && !repliesOpen && <Pressable accessibilityRole="button" onPress={onToggleReplies} hitSlop={5} style={styles.expandReplies}><Text style={styles.reply}>{loadingReplies ? '正在读取回复…' : `展开 ${item.replyCount} 条回复`}</Text><Ionicons name="chevron-down" size={13} color={C.icon} /></Pressable>}
+      {item.replyCount > 0 && depth === 0 && onToggleReplies && (initialLoading || !repliesOpen) && (initialLoading
+        ? <View style={[styles.expandReplies, { gap: 6 }]}><ReplySpinner color={C.footerAction} trackColor={C.iconFaint} /><Text style={styles.reply}>加载中…</Text></View>
+        : <Pressable accessibilityRole="button" onPress={onToggleReplies} hitSlop={5} style={styles.expandReplies}><Text style={styles.reply}>{loadingReplies ? '正在读取回复…' : `展开 ${item.replyCount} 条回复`}</Text><Ionicons name="chevron-down" size={13} color={C.icon} /></Pressable>)}
     </View>
     <View style={styles.actions}>
       <View style={styles.likeCol}>
@@ -162,11 +189,69 @@ type ListRow =
   | { key: string; type: 'replyEmpty'; comment: FullComment }
   | { key: string; type: 'replyError'; comment: FullComment; error: string };
 
-type ReplyState = { items: FullComment[]; cursor: string | null; hasMore: boolean; loading: boolean; loaded: boolean; error: string };
-type SheetCache = { workId: string; fullComments: FullComment[]; fullCursor: string | null; fullHasMore: boolean; repliesOpen: Record<string, boolean>; replyState: Record<string, ReplyState> };
-// One-slot cache so closing and reopening the sheet on the same video keeps the
-// loaded comments/replies instead of re-fetching; switching video drops it.
-let sheetCache: SheetCache | null = null;
+// Keep up to 12 recently viewed or preloaded works so switching/reopening
+// renders immediately while bounding memory usage.
+const commentCache = createCommentCacheStore(12);
+const inFlightFull = new Map<string, Promise<SheetCache>>();
+const inFlightGuest = new Map<string, Promise<void>>();
+export type CommentRequester = (operation: 'comments', params: Record<string, string>, timeoutMs?: number) => Promise<{ status: number; body: string }>;
+
+function fetchInitialFullComments(workId: string, request: CommentRequester): Promise<SheetCache> {
+  const existing = inFlightFull.get(workId);
+  if (existing) return existing;
+  const task = (async () => {
+    const response = await request('comments', {
+      aweme_id: workId, cursor: '0', count: '20', item_type: '0',
+      insert_ids: '', whale_cut_token: '', cut_version: '1', rcFT: '',
+    });
+    const page = parseCommentList(response.body, workId, '0', response.status);
+    const entry: SheetCache = {
+      workId,
+      loaded: true,
+      fullComments: mergeUniqueComments([], page.items, false),
+      fullCursor: page.nextCursor,
+      fullHasMore: page.hasMore,
+      repliesOpen: {},
+      replyState: {},
+    };
+    commentCache.set(entry);
+    return entry;
+  })();
+  inFlightFull.set(workId, task);
+  void task.finally(() => {
+    if (inFlightFull.get(workId) === task) inFlightFull.delete(workId);
+  });
+  return task;
+}
+
+/**
+ * Background-preload comments for a feed item so opening its comment sheet
+ * displays cached results without waiting. Transient errors stay silent.
+ */
+export async function prefetchWorkComments(
+  workId: string,
+  session: { loggedIn: boolean; request: CommentRequester },
+): Promise<void> {
+  if (!workId) return;
+  if (session.loggedIn) {
+    if (commentCache.get(workId)?.loaded) return;
+    await fetchInitialFullComments(workId, session.request).catch(() => {});
+    return;
+  }
+  if (cachedGuestComments(workId)) return;
+  if (inFlightGuest.has(workId)) {
+    await inFlightGuest.get(workId);
+    return;
+  }
+  const guestTask = fetchGuestCommentPreview(workId).then(() => {}).catch(() => {});
+  inFlightGuest.set(workId, guestTask);
+  try {
+    await guestTask;
+  } finally {
+    if (inFlightGuest.get(workId) === guestTask) inFlightGuest.delete(workId);
+  }
+}
+
 // Remember each video's comment scroll offset so closing and reopening the sheet
 // returns to where the user was, instead of jumping back to the first comment.
 const scrollPositions: Record<string, number> = {};
@@ -177,12 +262,20 @@ function useWorkComments(workId: string) {
   const { request, loggedIn, openLogin, checkLogin, loginDebug } = useDouyinSession();
   const [result, setResult] = useState<GuestCommentPreview | null>(() => cachedGuestComments(workId));
   const [error, setError] = useState(''); const [refreshing, setRefreshing] = useState(false); const [attempt, setAttempt] = useState(0);
-  const seed = sheetCache && sheetCache.workId === workId ? sheetCache : null;
+  const seed = commentCache.get(workId);
   const [fullComments, setFullComments] = useState<FullComment[]>(seed?.fullComments ?? []); const [fullCursor, setFullCursor] = useState<string | null>(seed?.fullCursor ?? null);
-  const [fullHasMore, setFullHasMore] = useState(seed?.fullHasMore ?? false); const [fullLoading, setFullLoading] = useState(false); const [fullLoadingMore, setFullLoadingMore] = useState(false); const [fullError, setFullError] = useState('');
+  const [fullHasMore, setFullHasMore] = useState<boolean>(seed?.fullHasMore ?? false); const [fullLoading, setFullLoading] = useState(false); const [fullLoadingMore, setFullLoadingMore] = useState(false); const [fullError, setFullError] = useState('');
   const [preview, setPreview] = useState<string | null>(null); const [savingPreview, setSavingPreview] = useState(false);
   const [repliesOpen, setRepliesOpen] = useState<Record<string, boolean>>(seed?.repliesOpen ?? {});
   const [replyState, setReplyState] = useState<Record<string, ReplyState>>(seed?.replyState ?? {});
+  const freshRepliesRef = useRef<Map<string, number>>(new Map());
+  const replyStateRef = useRef(replyState);
+  replyStateRef.current = replyState;
+  const clearFreshReply = useCallback((key: string) => { freshRepliesRef.current.delete(key); }, []);
+  const loadedRef = useRef(Boolean(seed?.loaded));
+  const ownerWorkRef = useRef(workId);
+  const aliveRef = useRef(true);
+  useEffect(() => () => { aliveRef.current = false; }, []);
   const current = result?.workId === workId ? result : null;
 
   const initedRef = useRef(false);
@@ -196,22 +289,34 @@ function useWorkComments(workId: string) {
     if (append) setFullLoadingMore(true); else setFullLoading(true);
     setFullError('');
     try {
+      if (!append && cursor === '0') {
+        const entry = await fetchInitialFullComments(workId, request);
+        if (!aliveRef.current || ownerWorkRef.current !== workId) return;
+        loadedRef.current = true;
+        setFullComments(entry.fullComments);
+        setFullCursor(entry.fullCursor);
+        setFullHasMore(entry.fullHasMore);
+        return;
+      }
       const response = await request('comments', {
         aweme_id: workId, cursor, count: '20', item_type: '0',
         insert_ids: '', whale_cut_token: '', cut_version: '1', rcFT: '',
       });
       const page = parseCommentList(response.body, workId, cursor, response.status);
-      setFullComments(previous => {
-        const next = append ? previous.slice() : [];
-        const seen = new Set(next.map(comment => comment.id));
-        for (const item of page.items) if (!seen.has(item.id)) { next.push(item); seen.add(item.id); }
-        return next;
-      });
+      if (!aliveRef.current || ownerWorkRef.current !== workId) return;
+      loadedRef.current = true;
+      setFullComments(previous => mergeUniqueComments(previous, page.items, append));
       setFullCursor(page.nextCursor);
       setFullHasMore(page.hasMore);
     } catch (failure) {
-      setFullError(failure instanceof Error ? failure.message : '读取评论失败，请重试。');
-    } finally { if (append) setFullLoadingMore(false); else setFullLoading(false); }
+      if (aliveRef.current && ownerWorkRef.current === workId) {
+        setFullError(failure instanceof Error ? failure.message : '读取评论失败，请重试。');
+      }
+    } finally {
+      if (aliveRef.current) {
+        if (append) setFullLoadingMore(false); else setFullLoading(false);
+      }
+    }
   }, [request, workId]);
 
   const loadReplies = useCallback(async (comment: FullComment, cursor: string, append: boolean, limit: number) => {
@@ -224,16 +329,19 @@ function useWorkComments(workId: string) {
         item_id: workId, comment_id: comment.id, cursor, count: String(limit), item_type: '0',
       }, 8000);
       const page = parseCommentList(response.body, workId, cursor, response.status);
+      const existingItems = replyStateRef.current[comment.id]?.items ?? [];
+      const existingIds = new Set(existingItems.map(item => item.id));
+      const freshReplies = page.items.filter(item => !existingIds.has(item.id));
+      freshReplies.forEach((item, index) => { freshRepliesRef.current.set(`${comment.id}_${item.id}`, index); });
+      animateRepliesLayout();
       setReplyState(previous => {
         const base = previous[comment.id] ?? { items: [], cursor: null, hasMore: false, loaded: false, loading: false, error: '' } as ReplyState;
-        const seen = new Set(base.items.map(item => item.id));
-        const merged = append ? base.items.slice() : [];
-        if (!append) seen.clear();
-        for (const item of page.items) if (!seen.has(item.id)) { merged.push(item); seen.add(item.id); }
+        const merged = mergeUniqueComments(base.items, page.items, append);
         return { ...previous, [comment.id]: { items: merged, cursor: page.nextCursor, hasMore: page.hasMore, loaded: true, loading: false, error: '' } };
       });
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : '回复读取失败，请重试。';
+      animateRepliesLayout();
       setReplyState(previous => {
         const base = previous[comment.id] ?? { items: [], cursor: null, hasMore: false, loaded: false, loading: false, error: '' } as ReplyState;
         return { ...previous, [comment.id]: { ...base, loading: false, error: message } };
@@ -242,10 +350,18 @@ function useWorkComments(workId: string) {
   }, [request, workId]);
 
   const toggleReplies = useCallback((comment: FullComment) => {
-    if (repliesOpen[comment.id]) { setRepliesOpen(previous => ({ ...previous, [comment.id]: false })); return; }
-    setRepliesOpen(previous => ({ ...previous, [comment.id]: true }));
+    if (repliesOpen[comment.id]) {
+      animateRepliesLayout();
+      setRepliesOpen(previous => ({ ...previous, [comment.id]: false }));
+      return;
+    }
     const state = replyState[comment.id];
-    if (!state || (!state.loaded && !state.loading)) void loadReplies(comment, '0', false, 3);
+    const initialLoad = !state || (!state.loaded && !state.loading);
+    // Initial loads swap the expand button for an in-place spinner on the same
+    // line, so skip the layout animation there; existing replies still animate.
+    if (!initialLoad) animateRepliesLayout();
+    setRepliesOpen(previous => ({ ...previous, [comment.id]: true }));
+    if (initialLoad) void loadReplies(comment, '0', false, 3);
   }, [repliesOpen, replyState, loadReplies]);
 
   const rows = useMemo<ListRow[]>(() => {
@@ -255,6 +371,9 @@ function useWorkComments(workId: string) {
       if (!repliesOpen[comment.id]) continue;
       const state = replyState[comment.id];
       if (state?.items.length) for (const reply of state.items) out.push({ key: `${comment.id}_${reply.id}`, type: 'reply', item: reply });
+      // While the first batch (or a retry) is loading with no replies on screen,
+      // keep the footer/error rows hidden: the in-place spinner replaces them.
+      if (state?.loading && !state?.items.length) continue;
       if (state?.error) out.push({ key: `${comment.id}_err`, type: 'replyError', comment, error: state.error });
       else if (state?.loaded && state.items.length === 0 && !state.hasMore) out.push({ key: `${comment.id}_empty`, type: 'replyEmpty', comment });
       out.push({ key: `${comment.id}_footer`, type: 'replyFooter', comment, hasMore: !!state?.hasMore && !!state?.cursor, loading: !!state?.loading });
@@ -263,8 +382,23 @@ function useWorkComments(workId: string) {
   }, [fullComments, repliesOpen, replyState]);
 
   useEffect(() => {
-    if (!loggedIn) return;
-    if (sheetCache && sheetCache.workId === workId && sheetCache.fullComments.length > 0) return;
+    ownerWorkRef.current = workId;
+    freshRepliesRef.current.clear();
+    if (!loggedIn) {
+      loadedRef.current = false;
+      return;
+    }
+    const cached = commentCache.get(workId);
+    if (cached?.loaded) {
+      loadedRef.current = true;
+      setFullComments(cached.fullComments);
+      setFullCursor(cached.fullCursor);
+      setFullHasMore(cached.fullHasMore);
+      setRepliesOpen(cached.repliesOpen);
+      setReplyState(cached.replyState);
+      return;
+    }
+    loadedRef.current = false;
     setFullComments([]); setFullCursor(null); setFullHasMore(false); setRepliesOpen({}); setReplyState({});
     void loadFull('0', false);
   }, [loggedIn, workId, loadFull]);
@@ -278,7 +412,11 @@ function useWorkComments(workId: string) {
     return () => { alive = false; abort.abort(); };
   }, [workId, attempt, loggedIn]);
 
-  useEffect(() => { sheetCache = { workId, fullComments, fullCursor, fullHasMore, repliesOpen, replyState }; }, [workId, fullComments, fullCursor, fullHasMore, repliesOpen, replyState]);
+  useEffect(() => {
+    if (ownerWorkRef.current !== workId) return;
+    if (!loadedRef.current && fullComments.length === 0) return;
+    commentCache.set({ workId, loaded: loadedRef.current, fullComments, fullCursor, fullHasMore, repliesOpen, replyState });
+  }, [workId, fullComments, fullCursor, fullHasMore, repliesOpen, replyState]);
 
   const retry = useCallback(() => { if (!refreshing) setAttempt(value => value + 1); }, [refreshing]);
   const retryFull = useCallback(() => { if (!fullLoading) void loadFull(fullComments.length ? (fullCursor ?? '0') : '0', false); }, [fullLoading, loadFull, fullComments.length, fullCursor]);
@@ -294,30 +432,52 @@ function useWorkComments(workId: string) {
     loggedIn, openLogin, loginDebug, current, error, refreshing,
     fullComments, fullCursor, fullHasMore, fullLoading, fullLoadingMore, fullError,
     rows, repliesOpen, replyState, preview, setPreview, savingPreview, savePreview,
+    freshRepliesRef, clearFreshReply,
     loadFull, loadReplies, toggleReplies, setRepliesOpen, retry, retryFull,
   };
 }
 
 function CommentStatusBanner({ ctrl }: { ctrl: WorkCommentsController }) {
-  const { styles, C } = useCommentTheme();
+  const { styles } = useCommentTheme();
+  if (ctrl.loggedIn) return null;
   return <>
-    {ctrl.loggedIn
-      ? <View style={styles.noticeFull}><Text style={styles.noticeFullText}>已登录 · 完整评论，支持翻页和楼中楼回复</Text>{ctrl.fullLoading && <ActivityIndicator size="small" color={C.green} />}</View>
-      : <View style={styles.notice}><Text style={styles.noticeText}>游客有限预览 · 登录后可看完整评论和回复</Text><Pressable accessibilityRole="button" accessibilityLabel="登录抖音" onPress={ctrl.openLogin} hitSlop={8}><Text style={styles.loginCta}>登录</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel="刷新评论预览" disabled={ctrl.refreshing} onPress={ctrl.retry} hitSlop={8}><Text style={styles.retry}>{ctrl.refreshing ? '读取中' : '刷新'}</Text></Pressable></View>}
-    {!ctrl.loggedIn && ctrl.loginDebug ? <Text style={styles.debug}>{ctrl.loginDebug}</Text> : null}
+    <View style={styles.notice}><Text style={styles.noticeText}>游客有限预览 · 登录后可看完整评论和回复</Text><Pressable accessibilityRole="button" accessibilityLabel="登录抖音" onPress={ctrl.openLogin} hitSlop={8}><Text style={styles.loginCta}>登录</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel="刷新评论预览" disabled={ctrl.refreshing} onPress={ctrl.retry} hitSlop={8}><Text style={styles.retry}>{ctrl.refreshing ? '读取中' : '刷新'}</Text></Pressable></View>
+    {ctrl.loginDebug ? <Text style={styles.debug}>{ctrl.loginDebug}</Text> : null}
   </>;
+}
+
+function AnimatedReplyRow({ item, rowKey, freshIndex, onPreview, clearFreshReply }: {
+  item: FullComment; rowKey: string; freshIndex?: number; onPreview?: (url: string) => void; clearFreshReply: (key: string) => void;
+}) {
+  const isFresh = freshIndex !== undefined;
+  const opacity = useSharedValue(isFresh ? 0 : 1);
+  const translateY = useSharedValue(isFresh ? -6 : 0);
+  useEffect(() => {
+    if (!isFresh) return;
+    const delay = Math.min(Math.max(0, freshIndex ?? 0), 5) * 20;
+    opacity.value = withDelay(delay, withTiming(1, { duration: 190, easing: Easing.out(Easing.cubic) }));
+    translateY.value = withDelay(delay, withTiming(0, { duration: 190, easing: Easing.out(Easing.cubic) }));
+    const timer = setTimeout(() => clearFreshReply(rowKey), delay + 190);
+    return () => { clearTimeout(timer); clearFreshReply(rowKey); };
+  }, [rowKey, isFresh, freshIndex, clearFreshReply, opacity, translateY]);
+  const style = useAnimatedStyle(() => ({ opacity: opacity.value, transform: [{ translateY: translateY.value }] }));
+  return <Animated.View style={style}><FullCommentRow item={item} depth={1} onPreview={onPreview} /></Animated.View>;
 }
 
 function FullRowView({ row, ctrl }: { row: ListRow; ctrl: WorkCommentsController }) {
   const { styles, C } = useCommentTheme();
   if (row.type === 'comment') {
     const state = ctrl.replyState[row.item.id];
-    return <FullCommentRow item={row.item} depth={0} repliesOpen={!!ctrl.repliesOpen[row.item.id]} loadingReplies={!!state?.loading} onToggleReplies={row.item.replyCount > 0 ? () => ctrl.toggleReplies(row.item) : undefined} onPreview={ctrl.setPreview} />;
+    return <FullCommentRow item={row.item} depth={0} repliesOpen={!!ctrl.repliesOpen[row.item.id]} loadingReplies={!!state?.loading} initialLoading={!!ctrl.repliesOpen[row.item.id] && !!state?.loading && !state?.items.length} onToggleReplies={row.item.replyCount > 0 ? () => ctrl.toggleReplies(row.item) : undefined} onPreview={ctrl.setPreview} />;
   }
-  if (row.type === 'reply') return <FullCommentRow item={row.item} depth={1} onPreview={ctrl.setPreview} />;
+  if (row.type === 'reply') return <AnimatedReplyRow item={row.item} rowKey={row.key} freshIndex={ctrl.freshRepliesRef.current.get(row.key)} onPreview={ctrl.setPreview} clearFreshReply={ctrl.clearFreshReply} />;
   if (row.type === 'replyFooter') return <View style={styles.replyFooter}>
-    {row.hasMore ? <Pressable accessibilityRole="button" disabled={row.loading} onPress={() => void ctrl.loadReplies(row.comment, ctrl.replyState[row.comment.id]?.cursor ?? '0', true, 10)} hitSlop={6} style={styles.footerActionRow}><Text style={styles.footerAction}>{row.loading ? '正在读取更多…' : '展开更多'}</Text><Ionicons name="chevron-down" size={13} color={C.icon} /></Pressable> : null}
-    <Pressable accessibilityRole="button" onPress={() => ctrl.setRepliesOpen(previous => ({ ...previous, [row.comment.id]: false }))} hitSlop={6} style={styles.footerActionRow}><Text style={styles.footerAction}>收起</Text><Ionicons name="chevron-up" size={13} color={C.icon} /></Pressable>
+    {row.hasMore ? <Pressable accessibilityRole="button" disabled={row.loading} onPress={() => void ctrl.loadReplies(row.comment, ctrl.replyState[row.comment.id]?.cursor ?? '0', true, 10)} hitSlop={6} style={[styles.footerActionRow, row.loading && { gap: 6 }]}>
+      {row.loading
+        ? <><ReplySpinner color={C.footerAction} trackColor={C.iconFaint} /><Text style={styles.footerAction}>加载中…</Text></>
+        : <><Text style={styles.footerAction}>展开更多</Text><Ionicons name="chevron-down" size={13} color={C.icon} /></>}
+    </Pressable> : null}
+    <Pressable accessibilityRole="button" onPress={() => { animateRepliesLayout(); ctrl.setRepliesOpen(previous => ({ ...previous, [row.comment.id]: false })); }} hitSlop={6} style={styles.footerActionRow}><Text style={styles.footerAction}>收起</Text><Ionicons name="chevron-up" size={13} color={C.icon} /></Pressable>
   </View>;
   if (row.type === 'replyEmpty') return <Text style={styles.replyEmpty}>暂无回复</Text>;
   return <Pressable accessibilityRole="button" onPress={() => void ctrl.loadReplies(row.comment, '0', false, 3)} style={styles.replyError}><Text style={styles.meta}>回复读取失败：{row.error}</Text><Text style={styles.retry}>点按重试</Text></Pressable>;

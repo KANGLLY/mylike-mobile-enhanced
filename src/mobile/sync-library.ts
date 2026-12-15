@@ -1,4 +1,4 @@
-import { parseVideoItems, parseVideoList, CommentReadError, type VideoItem } from '../douyin-bridge.ts';
+import { parseVideoItems, parseVideoList, CommentReadError, type VideoItem, type VideoPage } from '../douyin-bridge.ts';
 import type { LibraryImport, LibraryWork } from '../library-format.ts';
 import { appendSyncLog, clearSyncLog } from './sync-log.ts';
 
@@ -8,11 +8,14 @@ import { appendSyncLog, clearSyncLog } from './sync-log.ts';
 // cursor pagination (zero DOM growth, instant cursor resume) and fall back to
 // DOM-slimming scroll capture whenever direct requests are rejected.
 export type SyncStopReason =
+  | 'batch_saved'
+  | 'renderer_gone'
   | 'completed'
   | 'top_done'
   | 'idle_timeout'
   | 'total_timeout'
   | 'scroll_limit'
+  | 'segment_rotate'
   | 'rate_limit'
   | 'captcha'
   | 'auth'
@@ -49,12 +52,15 @@ export type CaptureBatchResult = {
 export type CaptureMode = 'top' | 'down' | 'full' | 'resume';
 export type SyncTarget = 'likes' | 'favorites' | 'both';
 export type CaptureOptions = {
-  onPage?: (page: CapturePage) => void;
+  // Streamed pages may be discarded immediately. The producer can pass its
+  // validated result so the consumer never reparses a successful page.
+  onPage?: (page: CapturePage, parsed?: VideoPage) => void;
   maxScrolls?: number;
   timeoutMs?: number;
   idleTimeoutMs?: number;
   resumeCursor?: string | null;
   mode?: CaptureMode;
+  maxSegmentPages?: number;
 };
 export type CaptureCollection = (
   kind: 'likes' | 'favorites',
@@ -65,8 +71,20 @@ export type SyncProgress = {
   stage: 'likes' | 'favorites';
   received: number;
   pages: number;
+  recentItemsPerSecond?: number;
   engine?: 'direct' | 'scroll';
   cursor?: string | null;
+  rotating?: boolean;
+};
+
+export const AUTO_ROTATE_SEGMENT_PAGES = 80;
+export const AUTO_ROTATE_MAX_SEGMENTS = 25;
+export const AUTO_ROTATE_DELAY_MS = 600;
+
+export type SegmentOptions = {
+  maxSegmentPages?: number;
+  rotateDelayMs?: number;
+  maxSegments?: number;
 };
 
 export type SyncDiagnostic = {
@@ -95,6 +113,7 @@ export type SyncCheckpoint = {
 
 export type SyncExtras = {
   resumeCursor?: { likes?: string | null; favorites?: string | null };
+  onBatchSaved?: (checkpoint: SyncCheckpoint) => void | Promise<void>;
   onCheckpoint?: (checkpoint: SyncCheckpoint) => void | Promise<void>;
   previousCheckpoint?: { likes?: SyncCheckpoint | null; favorites?: SyncCheckpoint | null };
 };
@@ -149,6 +168,10 @@ function classifyFailure(failure: unknown): { reason: SyncStopReason; statusCode
 
 export function formatSyncReason(reason: SyncStopReason, diagnostic?: Partial<SyncDiagnostic>): string {
   switch (reason) {
+    case 'batch_saved':
+      return '已保存这一批作品，可从断点继续';
+    case 'renderer_gone':
+      return '网页渲染进程已退出，本轮同步已停止';
     case 'completed':
       if (diagnostic?.items && diagnostic.items >= 2500 && diagnostic.hasMore === false) {
         return '接口返回 has_more=0（已到底或平台列表在该数量处截断）';
@@ -162,6 +185,8 @@ export function formatSyncReason(reason: SyncStopReason, diagnostic?: Partial<Sy
       return '达到单次同步最大时长上限，可从断点继续';
     case 'scroll_limit':
       return '达到单次最大翻页次数上限，可从断点继续';
+    case 'segment_rotate':
+      return '已达分段上限，正在自动释放网页内存并从断点续连';
     case 'rate_limit':
       return '触发抖音限频（429 / 请求过快），可稍后从断点继续';
     case 'captcha':
@@ -199,7 +224,10 @@ async function collectFromCapture(
   resumeCursor: string | null = null,
   previousCheckpoint: SyncCheckpoint | null = null,
   onCheckpoint?: (checkpoint: SyncCheckpoint) => void | Promise<void>,
-): Promise<{ items: VideoItem[]; alreadyFlushed: number; checkpoint: SyncCheckpoint }> {
+  onBatchSaved?: (checkpoint: SyncCheckpoint) => void | Promise<void>,
+  shouldStop?: () => boolean,
+  segmentOptions?: SegmentOptions,
+): Promise<number> {
   const startedAt = Date.now();
   const exportedAt = startedAt;
   let pages = 0;
@@ -211,130 +239,207 @@ async function collectFromCapture(
   let lastError: unknown = null;
   let usedDirect = false;
   let usedScroll = false;
+  let lastRecentItemsPerSecond: number | undefined;
 
   const liveSeen = new Set<string>();
-  const allItems: VideoItem[] = [];
+  const samples: { at: number; count: number }[] = [];
+  const previousCount = mode === 'resume' ? previousCheckpoint?.receivedCount ?? 0 : 0;
   let pendingBatch: VideoItem[] = [];
   let importChain = Promise.resolve();
 
-  const enqueueFlush = (force = false) => {
+  const enqueueFlush = (nextCursor?: string | null, emitCheckpoint = true) => {
     if (!pendingBatch.length) return;
-    if (!force && pendingBatch.length < FLUSH_EVERY_PAGES * 15) return;
     const batch = pendingBatch;
     pendingBatch = [];
     const orderBase = flushedCount;
     flushedCount += batch.length;
-    importChain = importChain.then(async () => { await importCollection(makeLibraryImport(kind, batch, exportedAt, orderBase)); });
+    // Freeze the cursor and counts now. More pages can arrive before SQLite commits.
+    const count = flushedCount;
+    const at = Date.now();
+    const elapsedMs = Math.max(1, at - startedAt);
+    const snapshot: SyncCheckpoint | null = emitCheckpoint && onBatchSaved && nextCursor && mode !== 'top' ? {
+      kind, resumeCursor: nextCursor, receivedCount: previousCount + count, updatedAt: at,
+      diagnostic: {
+        kind, reason: 'batch_saved', pages, items: count, hasMore: true, nextCursor,
+        engine: usedDirect && usedScroll ? 'mixed' : usedDirect ? 'direct' : 'scroll',
+        lastStatus, lastStatusCode, elapsedMs, avgPageMs: Math.round(elapsedMs / pages),
+        detail: '', at,
+      },
+    } : null;
+    importChain = importChain.then(async () => {
+      await importCollection(makeLibraryImport(kind, batch, exportedAt, orderBase));
+      if (snapshot) await onBatchSaved?.(snapshot);
+    });
   };
 
   const maxScrolls = mode === 'top' ? 4 : (mode === 'full' || mode === 'resume') ? 1500 : 70;
   const timeoutMs = mode === 'top' ? 55_000 : (mode === 'full' || mode === 'resume') ? 900_000 : 120_000;
   const idleTimeoutMs = mode === 'top' ? 9_000 : (mode === 'full' || mode === 'resume') ? 25_000 : 14_000;
+  const canRotate = mode === 'full' || mode === 'resume';
+  const maxSegmentPages = canRotate
+    ? Math.max(1, Math.floor(segmentOptions?.maxSegmentPages ?? AUTO_ROTATE_SEGMENT_PAGES))
+    : 0;
+  const rotateDelayMs = Math.max(0, segmentOptions?.rotateDelayMs ?? AUTO_ROTATE_DELAY_MS);
+  const maxSegments = Math.max(1, Math.floor(segmentOptions?.maxSegments ?? AUTO_ROTATE_MAX_SEGMENTS));
 
-  let rawResult: CapturePage[] | CaptureBatchResult;
-  let captureFailure: unknown = null;
+  const consumePage = (page: CapturePage, parsed?: VideoPage) => {
+    pages += 1;
+    lastStatus = page.status;
+    if (page.engine === 'direct') usedDirect = true;
+    else usedScroll = true;
 
-  try {
-    rawResult = await capture(kind, {
-      maxScrolls,
-      timeoutMs,
-      idleTimeoutMs,
-      resumeCursor,
-      mode,
-      onPage: (page) => {
-        pages += 1;
-        lastStatus = page.status;
-        if (page.engine === 'direct') usedDirect = true;
-        else usedScroll = true;
-        try {
-          const parsed = parseVideoList(page.body, page.cursor ?? '', page.status);
-          lastStatusCode = '0';
-          lastHasMore = parsed.hasMore;
-          if (parsed.nextCursor) lastValidCursor = parsed.nextCursor;
-          for (const item of parsed.items) {
-            if (!liveSeen.has(item.id)) {
-              liveSeen.add(item.id);
-              allItems.push(item);
-              pendingBatch.push(item);
-            }
-          }
-          if (pages % FLUSH_EVERY_PAGES === 0) enqueueFlush(true);
-        } catch (err) {
-          // If pagination check failed (e.g. missing has_more on a partial mock) fall back to parseVideoItems.
-          try {
-            const fallbackItems = parseVideoItems(page.body, page.status);
-            for (const item of fallbackItems) {
-              if (!liveSeen.has(item.id)) {
-                liveSeen.add(item.id);
-                allItems.push(item);
-                pendingBatch.push(item);
-              }
-            }
-            if (pages % FLUSH_EVERY_PAGES === 0) enqueueFlush(true);
-          } catch (itemErr) {
-            lastError = itemErr ?? err;
-            const classified = classifyFailure(lastError);
-            if (classified.statusCode) lastStatusCode = classified.statusCode;
-          }
-        }
-        onProgress?.({
-          stage: kind,
-          received: liveSeen.size,
-          pages,
-          engine: page.engine,
-          cursor: lastValidCursor,
-        });
-      },
-    });
-  } catch (err) {
-    captureFailure = err;
-    rawResult = { pages: [] };
-  }
-
-  const captured = Array.isArray(rawResult) ? rawResult : rawResult.pages;
-  const externalDiag = Array.isArray(rawResult) ? undefined : rawResult.diagnostic;
-
-  // Authoritative pass over returned pages in case onPage wasn't called by a mock or skipped rows.
-  if (captured.length && !allItems.length) {
-    for (const page of captured) {
-      pages = Math.max(pages, captured.length);
-      lastStatus = page.status;
-      if (page.engine === 'direct') usedDirect = true;
-      else usedScroll = true;
+    let items: VideoItem[] = [];
+    let nextCursor: string | null = null;
+    try {
+      const list = parsed ?? parseVideoList(page.body, page.cursor ?? '', page.status);
+      lastStatusCode = '0';
+      lastHasMore = list.hasMore;
+      nextCursor = list.nextCursor;
+      if (list.nextCursor) lastValidCursor = list.nextCursor;
+      items = list.items;
+    } catch {
+      // Partial pages without pagination metadata can still contain usable rows.
       try {
-        const parsed = parseVideoList(page.body, page.cursor ?? '', page.status);
-        lastStatusCode = '0';
-        lastHasMore = parsed.hasMore;
-        if (parsed.nextCursor) lastValidCursor = parsed.nextCursor;
-        for (const item of parsed.items) {
-          if (!liveSeen.has(item.id)) {
-            liveSeen.add(item.id);
-            allItems.push(item);
-            pendingBatch.push(item);
-          }
-        }
+        items = parseVideoItems(page.body, page.status);
       } catch (err) {
-        try {
-          const list = parseVideoItems(page.body, page.status);
-          for (const item of list) {
-            if (!liveSeen.has(item.id)) {
-              liveSeen.add(item.id);
-              allItems.push(item);
-              pendingBatch.push(item);
-            }
-          }
-        } catch (itemErr) {
-          lastError = itemErr ?? err;
-        }
+        lastError = err;
+        const classified = classifyFailure(err);
+        if (classified.statusCode) lastStatusCode = classified.statusCode;
       }
     }
+    for (const item of items) {
+      if (liveSeen.has(item.id)) continue;
+      liveSeen.add(item.id);
+      pendingBatch.push(item);
+    }
+    if (pages % FLUSH_EVERY_PAGES === 0) enqueueFlush(nextCursor);
+    const now = Date.now();
+    samples.push({ at: now, count: liveSeen.size });
+    if (samples.length > FLUSH_EVERY_PAGES + 1) samples.shift();
+    const span = now - samples[0].at;
+    const recentItemsPerSecond = span >= 1000 ? (liveSeen.size - samples[0].count) * 1000 / span : undefined;
+    lastRecentItemsPerSecond = recentItemsPerSecond;
+    onProgress?.({ stage: kind, received: liveSeen.size, pages, engine: page.engine, cursor: lastValidCursor, recentItemsPerSecond });
+  };
+
+  let externalDiag: Partial<CaptureDiagnostic> | undefined;
+  let captureFailure: unknown = null;
+  let segments = 0;
+  let activeMode: CaptureMode = mode;
+  let activeResumeCursor: string | null = resumeCursor;
+
+  while (true) {
+    segments += 1;
+    const segmentStartPages = pages;
+    let rawResult: CapturePage[] | CaptureBatchResult;
+    captureFailure = null;
+    const segmentMaxScrolls = segments === 1 ? maxScrolls : Math.max(1, maxScrolls - pages);
+    const segmentTimeoutMs = segments === 1
+      ? timeoutMs
+      : Math.max(1, timeoutMs - (Date.now() - startedAt));
+    try {
+      rawResult = await capture(kind, {
+        maxScrolls: segmentMaxScrolls,
+        timeoutMs: segmentTimeoutMs,
+        idleTimeoutMs,
+        resumeCursor: activeResumeCursor,
+        mode: activeMode,
+        onPage: consumePage,
+        ...(maxSegmentPages > 0 ? { maxSegmentPages } : {}),
+      });
+    } catch (err) {
+      captureFailure = err;
+      rawResult = { pages: [] };
+    }
+
+    const captured = Array.isArray(rawResult) ? rawResult : rawResult.pages;
+    const segDiag = Array.isArray(rawResult) ? undefined : rawResult.diagnostic;
+
+    // Older producers may only return a batch. Never replay streamed pages.
+    if (pages === segmentStartPages) {
+      for (const page of captured) consumePage(page);
+    }
+
+    const segmentPages = pages - segmentStartPages;
+    const stopped = Boolean(shouldStop?.());
+    const segReason = segDiag?.reason;
+    const segHasMore = segDiag?.hasMore ?? lastHasMore;
+    const segNextCursor = segDiag?.nextCursor ?? (segHasMore === false ? null : lastValidCursor);
+    const shouldRotate = canRotate
+      && !captureFailure
+      && !stopped
+      && segReason === 'segment_rotate'
+      && segHasMore !== false
+      && Boolean(segNextCursor)
+      && segmentPages > 0
+      && segments < maxSegments;
+
+    if (shouldRotate && segNextCursor) {
+      // 1. Write works first and wait for the whole import chain to finish.
+      enqueueFlush(segNextCursor, false);
+      await importChain;
+      // 2. Only after committed writes may the checkpoint advance.
+      const at = Date.now();
+      const elapsedMs = Math.max(1, at - startedAt);
+      const rotateDiag: SyncDiagnostic = {
+        kind,
+        engine: usedDirect && usedScroll ? 'mixed' : usedDirect ? 'direct' : 'scroll',
+        reason: 'segment_rotate',
+        pages,
+        items: liveSeen.size,
+        hasMore: true,
+        nextCursor: segNextCursor,
+        lastStatus,
+        lastStatusCode,
+        elapsedMs,
+        avgPageMs: pages > 0 ? Math.round(elapsedMs / pages) : 0,
+        detail: '',
+        at,
+      };
+      const rotateCheckpoint: SyncCheckpoint = {
+        kind,
+        resumeCursor: segNextCursor,
+        receivedCount: previousCount + flushedCount,
+        diagnostic: rotateDiag,
+        updatedAt: at,
+      };
+      await onBatchSaved?.(rotateCheckpoint);
+      await onCheckpoint?.(rotateCheckpoint);
+      appendSyncLog(`auto_rotate[${kind}] segment=${segments} pages=${pages} received=${previousCount + flushedCount} cursor=${segNextCursor}`);
+      onProgress?.({
+        stage: kind,
+        received: liveSeen.size,
+        pages,
+        engine: usedScroll ? 'scroll' : 'direct',
+        cursor: segNextCursor,
+        recentItemsPerSecond: lastRecentItemsPerSecond,
+        rotating: true,
+      });
+      if (rotateDelayMs > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, rotateDelayMs));
+      }
+      if (shouldStop?.()) {
+        externalDiag = segDiag ? { ...segDiag, reason: 'cancelled' } : { reason: 'cancelled' };
+        break;
+      }
+      activeMode = 'resume';
+      activeResumeCursor = segNextCursor;
+      continue;
+    }
+
+    externalDiag = canRotate && segReason === 'segment_rotate' && segHasMore === false
+      ? (segDiag ? { ...segDiag, reason: 'completed', nextCursor: null } : undefined)
+      : segDiag;
+    if (stopped && segReason === 'segment_rotate') {
+      externalDiag = externalDiag ? { ...externalDiag, reason: 'cancelled' } : { reason: 'cancelled' };
+    }
+    break;
   }
 
-  // Always flush any already-captured pages before throwing or returning.
-  enqueueFlush(true);
+  enqueueFlush();
   await importChain;
 
-  const elapsedMs = Math.max(1, externalDiag?.elapsedMs ?? (Date.now() - startedAt));
+  const elapsedMs = Math.max(1, Date.now() - startedAt, externalDiag?.elapsedMs ?? 0);
   const totalPages = Math.max(pages, externalDiag?.pages ?? 0);
   const engine: SyncEngine = externalDiag?.engine ?? (usedDirect && usedScroll ? 'mixed' : usedDirect ? 'direct' : 'scroll');
 
@@ -347,7 +452,7 @@ async function collectFromCapture(
     detail = classified.detail;
   } else if (!externalDiag?.reason) {
     if (mode === 'top' && totalPages >= 4 && lastHasMore !== false) reason = 'top_done';
-    else if (lastError && !allItems.length) {
+    else if (lastError && !liveSeen.size) {
       const classified = classifyFailure(lastError);
       reason = classified.reason;
       detail = classified.detail;
@@ -366,14 +471,14 @@ async function collectFromCapture(
     engine,
     reason,
     pages: totalPages,
-    items: allItems.length,
+    items: liveSeen.size,
     hasMore: finalHasMore,
     nextCursor: finalCursor,
     lastStatus: externalDiag?.lastStatus ?? lastStatus,
     lastStatusCode: externalDiag?.lastStatusCode || lastStatusCode,
     elapsedMs,
     avgPageMs: totalPages > 0 ? Math.round(elapsedMs / totalPages) : 0,
-    detail: detail || formatSyncReason(reason, { items: allItems.length, hasMore: finalHasMore }),
+    detail: detail || formatSyncReason(reason, { items: liveSeen.size, hasMore: finalHasMore }),
     at: Date.now(),
   };
 
@@ -387,7 +492,7 @@ async function collectFromCapture(
   const checkpoint: SyncCheckpoint = {
     kind,
     resumeCursor: nextResumeCursor,
-    receivedCount: mode === 'resume' ? (previousCheckpoint?.receivedCount ?? 0) + allItems.length : allItems.length,
+    receivedCount: mode === 'top' && previousCheckpoint?.resumeCursor ? previousCheckpoint.receivedCount : previousCount + liveSeen.size,
     diagnostic,
     updatedAt: Date.now(),
   };
@@ -396,7 +501,7 @@ async function collectFromCapture(
 
   if (captureFailure) throw captureFailure;
 
-  if (!captured.length) {
+  if (!pages) {
     if (externalDiag?.reason === 'cancelled') throw new Error('已取消更新。');
     if (externalDiag?.reason === 'captcha') {
       throw new CommentReadError('restricted', diagnostic.detail || '抖音触发了安全验证，请完成验证后重试。');
@@ -411,9 +516,9 @@ async function collectFromCapture(
       ? '没有捕获到“我的喜欢”数据，请确认已登录抖音后重试。'
       : '没有捕获到“我的收藏”数据，请确认已登录抖音后重试。');
   }
-  if (!allItems.length && lastError) throw lastError;
+  if (!liveSeen.size && lastError) throw lastError;
 
-  return { items: allItems, alreadyFlushed: flushedCount, checkpoint };
+  return liveSeen.size;
 }
 
 export type SyncResult = { liked: number; saved: number };
@@ -426,6 +531,7 @@ export async function syncDouyinLibrary(
   mode: CaptureMode = 'down',
   target: SyncTarget = 'both',
   extras?: SyncExtras,
+  segmentOptions?: SegmentOptions,
 ): Promise<SyncResult> {
   clearSyncLog();
   appendSyncLog(`syncDouyinLibrary start mode=${mode} target=${target} resumeLikes=${extras?.resumeCursor?.likes ?? '-'} resumeFavs=${extras?.resumeCursor?.favorites ?? '-'}`);
@@ -433,7 +539,7 @@ export async function syncDouyinLibrary(
   let saved = 0;
 
   if (target !== 'favorites') {
-    const res = await collectFromCapture(
+    liked = await collectFromCapture(
       captureCollection,
       importCollection,
       'likes',
@@ -442,13 +548,15 @@ export async function syncDouyinLibrary(
       extras?.resumeCursor?.likes ?? null,
       extras?.previousCheckpoint?.likes ?? null,
       extras?.onCheckpoint,
+      extras?.onBatchSaved,
+      shouldStop,
+      segmentOptions,
     );
-    liked = res.items.length;
   }
   if (shouldStop?.()) throw new Error('已取消更新。');
 
   if (target !== 'likes') {
-    const res = await collectFromCapture(
+    saved = await collectFromCapture(
       captureCollection,
       importCollection,
       'favorites',
@@ -457,8 +565,10 @@ export async function syncDouyinLibrary(
       extras?.resumeCursor?.favorites ?? null,
       extras?.previousCheckpoint?.favorites ?? null,
       extras?.onCheckpoint,
+      extras?.onBatchSaved,
+      shouldStop,
+      segmentOptions,
     );
-    saved = res.items.length;
   }
   if (shouldStop?.()) throw new Error('已取消更新。');
 

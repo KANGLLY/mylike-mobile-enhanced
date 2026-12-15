@@ -7,9 +7,10 @@ import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withTiming
 import { scheduleOnRN } from 'react-native-worklets';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CommentSheet } from '../CommentSheet';
+import { CommentSheet, prefetchWorkComments } from '../CommentSheet';
 import { mediaHeaders } from '../douyin';
 import { useMobile } from './context';
+import { useDouyinSession } from './douyin-session';
 import { LibraryScreen, type OpenQueue } from './LibraryScreen';
 import { MediaSlot, type MediaControl, type MediaInfo } from './Media';
 import { rates, type Scope, type Session, type Source } from './model';
@@ -187,6 +188,20 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   useLayoutEffect(() => { cancelAnimation(x); x.value = side === 'author' ? -width : 0; }, [width]);
   const [captionOpen, setCaptionOpen] = useState(false);
   useEffect(() => { setCaptionOpen(false); }, [id]);
+  const { request: commentRequest, loggedIn: commentLoggedIn, checkLogin: checkCommentLogin } = useDouyinSession();
+  const checkedCommentLogin = useRef(false);
+  useEffect(() => {
+    if (!preferences.prefetchComments || !playing || checkedCommentLogin.current) return;
+    checkedCommentLogin.current = true;
+    if (!commentLoggedIn) void checkCommentLogin(true);
+  }, [preferences.prefetchComments, playing, commentLoggedIn, checkCommentLogin]);
+  useEffect(() => {
+    if (!preferences.prefetchComments || !playing || !id) return;
+    const timer = setTimeout(() => {
+      void prefetchWorkComments(id, { loggedIn: commentLoggedIn, request: commentRequest });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [preferences.prefetchComments, playing, id, commentLoggedIn, commentRequest]);
   const captionText = current.work?.title || current.data?.title || '抖音作品';
   const liked = marks[id]?.liked ?? current.work?.liked ?? false;
   const saved = marks[id]?.saved ?? current.work?.saved ?? false;
@@ -298,12 +313,18 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
       {!comments && !chromeHidden && <View pointerEvents="box-none" style={[styles.header, { top: chrome.top, left: Math.max(5, insets.left), right: Math.max(5, insets.right) }]}>
         {onBack
           ? <IconButton name="chevron-back" size={22} color="#ffffffb3" label="返回内容库" onPress={onBack} />
-          : <Pressable accessibilityRole="button" accessibilityLabel="筛选轮播年份与月份" onPress={() => setRangeOpen(true)} hitSlop={10} style={[styles.rangeToggle, hasRangeFilter && styles.rangeToggleOn]}>
-              <Ionicons name="calendar-outline" size={13} color={hasRangeFilter ? '#ffd25e' : '#ffffffb3'} />
-              <Text style={[styles.rangeToggleText, hasRangeFilter && styles.rangeToggleTextOn]}>{hasRangeFilter ? '已筛选' : '范围'}</Text>
-            </Pressable>}
+          : preferences.showHomeTopControls
+            ? <Pressable accessibilityRole="button" accessibilityLabel="筛选轮播年份与月份" onPress={() => setRangeOpen(true)} hitSlop={10} style={[styles.rangeToggle, hasRangeFilter && styles.rangeToggleOn]}>
+                <Ionicons name="calendar-outline" size={13} color={hasRangeFilter ? '#ffffff' : '#ffffffb3'} />
+                <Text style={[styles.rangeToggleText, hasRangeFilter && styles.rangeToggleTextOn]}>{hasRangeFilter ? '已筛选' : '范围'}</Text>
+              </Pressable>
+            : <View style={styles.headerSpacer} />}
         {onSource ? <View style={styles.channels}>{([['all','推荐'],['likes','喜欢'],['favorites','收藏']] as const).map(([key, label]) => <Pressable key={key} style={styles.channelTab} onPress={() => { if (key !== source) onSource(key); else void refresh(); }}><Text style={[styles.channel, key === source && styles.channelActive]}>{label}</Text>{key === source && <View style={styles.channelUnderline} />}</Pressable>)}</View> : <Text style={ui.text}>{title || '回看'}</Text>}
-        <Pressable accessibilityRole="button" accessibilityLabel={preferences.danmaku ? '关闭弹幕' : '开启弹幕'} onPress={() => setPreferences({ danmaku: !preferences.danmaku })} hitSlop={10} style={styles.danmakuToggle}><Text style={[styles.danmakuToggleText, preferences.danmaku && styles.danmakuToggleOn]}>弹</Text></Pressable>
+        {preferences.showHomeTopControls
+          ? <Pressable accessibilityRole="button" accessibilityLabel={preferences.danmaku ? '关闭弹幕' : '开启弹幕'} onPress={() => setPreferences({ danmaku: !preferences.danmaku })} hitSlop={10} style={[styles.danmakuToggle, preferences.danmaku && styles.danmakuToggleActive]}>
+              <Text style={[styles.danmakuToggleText, preferences.danmaku && styles.danmakuToggleOn]}>弹</Text>
+            </Pressable>
+          : <View style={styles.headerSpacer} />}
       </View>}
       {error && !chromeHidden && <Pressable style={[styles.error, { top: chrome.top + 65 }]} onPress={() => void refresh()}><Text style={ui.error}>{error} · 点按重试</Text></Pressable>}
       {!chromeHidden && <Animated.View pointerEvents="none" style={[styles.heart, heartStyle]}><Ionicons name="heart" size={110} color="#fc2f56" /></Animated.View>}
@@ -381,11 +402,12 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#151723', overflow: 'hidden' }, feed: { backgroundColor: '#000' }, media: { position: 'absolute', left: 0, right: 0, top: 0 },
   empty: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 20, padding: 30 },
   header: { position: 'absolute', top: 0, left: 5, right: 5, height: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', zIndex: 5 },
+  headerSpacer: { width: 44, height: 44 },
   channels: { flexDirection: 'row', alignItems: 'center', gap: 22 }, channelTab: { height: 44, justifyContent: 'center', paddingBottom: 5 },
   channel: { color: '#ffffff70', fontSize: 14.5, lineHeight: 20, fontWeight: '500', textShadowColor: '#0003', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 }, channelActive: { color: '#ffffffd9', fontSize: 15, fontWeight: '600' },
   channelUnderline: { position: 'absolute', bottom: 5, alignSelf: 'center', width: 18, height: 2, borderRadius: 2, backgroundColor: '#ffffffbf' },
-  danmakuToggle: { width: 30, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#ffffff14' }, danmakuToggleText: { color: '#ffffff8c', fontSize: 12, fontWeight: '600' }, danmakuToggleOn: { color: '#ffd25e' },
-  rangeToggle: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 13, backgroundColor: '#ffffff14' }, rangeToggleOn: { backgroundColor: '#ffffff24' }, rangeToggleText: { color: '#ffffffb3', fontSize: 11.5, fontWeight: '600' }, rangeToggleTextOn: { color: '#ffd25e' },
+  danmakuToggle: { width: 30, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#ffffff14' }, danmakuToggleText: { color: '#ffffff8c', fontSize: 12, fontWeight: '600' }, danmakuToggleOn: { color: '#ffffff' }, danmakuToggleActive: { backgroundColor: '#ffffff26' },
+  rangeToggle: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 13, backgroundColor: '#ffffff14' }, rangeToggleOn: { backgroundColor: '#ffffff26' }, rangeToggleText: { color: '#ffffffb3', fontSize: 11.5, fontWeight: '600' }, rangeToggleTextOn: { color: '#ffffff' },
   caption: { position: 'absolute', left: 12, right: 78, zIndex: 2 },
   author: { color: '#fff', fontSize: 17, lineHeight: 23, fontWeight: '600', marginBottom: 8, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   description: { color: '#ffffffe6', fontSize: 15.5, lineHeight: 22, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 }, captionToggle: { color: '#ffffffcc', fontSize: 13, fontWeight: '600', marginTop: 3, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 }, note: { color: '#ddd', fontSize: 10, marginTop: 5 },

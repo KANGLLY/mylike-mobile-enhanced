@@ -32,13 +32,19 @@ export const MediaSlot = memo(function MediaSlot({ id, current, active, warm, pr
 }) {
   const { store } = useMobile(); const { work: readWork } = store; const [work, setWork] = useState<Work | null>(null); const [data, setData] = useState<MediaResult | null>(() => peekMedia(id));
   const [error, setError] = useState(''); const [attempt, setAttempt] = useState(0); const [candidate, setCandidate] = useState(0);
-  const [waiting, setWaiting] = useState(false); const [musicUnavailable, setMusicUnavailable] = useState(false); const [liveFailed, setLiveFailed] = useState(false);
+  const [waiting, setWaiting] = useState(false); const [musicUnavailable, setMusicUnavailable] = useState(false); const [musicAttempt, setMusicAttempt] = useState(0); const [liveFailed, setLiveFailed] = useState(false);
   const [visibleFrame, setVisibleFrame] = useState<object | null>(null);
   const [livePhase, setLivePhase] = useState<MediaInfo['livePhase']>('none');
   const [videoDuration, setVideoDuration] = useState(0);
   const lastTime = useRef(point?.kind === 'video' ? point.value : 0);
   const currentRole = useRef(current); currentRole.current = current;
   const preloadFailed = useRef(false);
+  const musicRefreshed = useRef(false);
+  const mountedRef = useRef(true);
+  const activeIdRef = useRef(id); activeIdRef.current = id;
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => { musicRefreshed.current = false; setMusicUnavailable(false); setMusicAttempt(0); }, [id]);
+  useEffect(() => { if (!current) { musicRefreshed.current = false; setMusicUnavailable(false); } }, [current]);
   const stopMusic = useRef<(() => void) | null>(null); const stopClip = useRef<(() => void) | null>(null);
   const needed = active || warm || retained;
   const preparedVideo = useRef(false);
@@ -55,7 +61,7 @@ export const MediaSlot = memo(function MediaSlot({ id, current, active, warm, pr
     const timeout = setTimeout(() => setWaiting(true), 350); return () => clearTimeout(timeout);
   }, [current, data, error]);
   useLayoutEffect(() => { setLiveFailed(false); setLivePhase('none'); }, [photo]);
-  const retry = useCallback(() => { stopMusic.current?.(); stopClip.current?.(); forgetMedia(id); setData(null); setError(''); setCandidate(0); setMusicUnavailable(false); setLiveFailed(false); setAttempt(n => n + 1); }, [id]);
+  const retry = useCallback(() => { stopMusic.current?.(); stopClip.current?.(); forgetMedia(id); musicRefreshed.current = false; setData(null); setError(''); setCandidate(0); setMusicUnavailable(false); setMusicAttempt(n => n + 1); setLiveFailed(false); setAttempt(n => n + 1); }, [id]);
   const commands = useMemo<MediaControl>(() => ({ id, retry, seek: null, silence: () => { stopMusic.current?.(); stopClip.current?.(); } }), [id, retry]);
   const localControl = useRef<MediaControl | null>(commands); localControl.current = commands;
   useLayoutEffect(() => {
@@ -81,7 +87,29 @@ export const MediaSlot = memo(function MediaSlot({ id, current, active, warm, pr
   }, [id, work, data, failure, album, frame, liveFailed, musicUnavailable, livePhase, videoDuration, onInfo]);
   useEffect(() => { if (current && failure) onReady(id); }, [current, failure, id, onReady]);
   const clipFailed = useCallback(() => setLiveFailed(true), []);
-  const musicFailed = useCallback(() => setMusicUnavailable(true), []);
+  const musicFailed = useCallback(() => {
+    if (!currentRole.current || musicRefreshed.current) {
+      setMusicUnavailable(true);
+      return;
+    }
+    musicRefreshed.current = true;
+    const targetId = id;
+    forgetMedia(targetId);
+    void loadMedia(targetId)
+      .then(fresh => {
+        if (!mountedRef.current || activeIdRef.current !== targetId) return;
+        if ('images' in fresh && fresh.musicCandidates.length > 0) {
+          setData(fresh);
+          setMusicUnavailable(false);
+          setMusicAttempt(n => n + 1);
+          return;
+        }
+        setMusicUnavailable(true);
+      })
+      .catch(() => {
+        if (mountedRef.current && activeIdRef.current === targetId) setMusicUnavailable(true);
+      });
+  }, [id]);
   return <View style={[StyleSheet.absoluteFill, styles.surface]}>
     {uri && keepVideo && <Video key={uri} id={id} uri={uri} current={current} active={active} prime={warm && !current} prepare={prepare} paused={paused} boosted={boosted} seeking={seeking} rate={rate} auto={auto}
       width={width} height={height} sourceSize={size} allowZoom={allowZoom} position={lastTime} control={localControl} handoff={handoff} onFrame={revealFrame} onDuration={setVideoDuration} onTime={onTime} onReady={onReady} onEnd={onEnd} onPause={onPause} onFailure={() => { if (!currentRole.current) preloadFailed.current = true; setCandidate(n => n === candidate ? n + 1 : n); }} />}
@@ -90,7 +118,7 @@ export const MediaSlot = memo(function MediaSlot({ id, current, active, warm, pr
       ? renderArticle(album.article, album.images[photo]?.candidates[0] ?? album.article.headerImages[0], () => { if (current) onReady(id); }, active, paused)
       : <Gallery id={id} images={album.images} backgroundColor={undefined} photo={photo} width={width} x={photoX} current={current} active={active} retained={retained}
           paused={paused} boosted={boosted} rate={rate} stopClip={stopClip} onReady={onReady} onUnavailable={clipFailed} onPhase={setLivePhase} />)}
-    {album && current && needed && album.musicCandidates.length > 0 && <GalleryMusic key={id} candidates={album.musicCandidates} enabled={active && !paused} stopMusic={stopMusic} onUnavailable={musicFailed} />}
+    {album && current && needed && album.musicCandidates.length > 0 && <GalleryMusic key={`${id}:${attempt}:${musicAttempt}`} candidates={album.musicCandidates} enabled={active && !paused} stopMusic={stopMusic} onUnavailable={musicFailed} />}
     {waiting && current && active && <ActivityIndicator color="#fff" style={styles.wait} />}
   </View>;
 });
