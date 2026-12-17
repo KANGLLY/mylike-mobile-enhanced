@@ -138,7 +138,7 @@ test('large media queues stay bounded and offscreen cards preserve fractional co
   assert.equal(card.style.containIntrinsicBlockSize, '181.5px');
 });
 
-function scrollHarness() {
+function scrollHarness(max = 1000) {
   let now = 0;
   let nextTimer = 1;
   const timers = new Map<number, { fn: () => void; at: number; every: number | null }>();
@@ -212,7 +212,7 @@ function scrollHarness() {
     MutationObserver: MockMutationObserver,
     CSS: window.CSS,
   });
-  const bootstrap = scrollLoopScript({ opKind: 'likes', max: 1000, initialPaused: false });
+  const bootstrap = scrollLoopScript({ opKind: 'likes', max, initialPaused: false });
   runInContext(`function __scrollInit(){
     function logCap(msg){ try{window.ReactNativeWebView.postMessage(JSON.stringify({__mylikeLog:true,op:'likes',msg:String(msg||'')}));}catch(e){} }
     window.__mylikePauseScroll=function(){if(window.__mylikeScrollCtrl)window.__mylikeScrollCtrl.paused=true;};
@@ -304,4 +304,17 @@ test('scroll pushSoon nudges within the minimum gap and ignores pause or stale r
   h.advance(2000);
   assert.equal(h.scrolls(), 4);
   assert.ok(h.probes() >= 1);
+});
+
+test('slow initial rendering does not consume the top update scroll budget', () => {
+  const h = scrollHarness(4);
+  h.init();
+  h.advance(8000);
+  const ended = () => h.messages.some((m: any) => m.__mylikeScrollEnd);
+  assert.equal(ended(), false);
+  h.window.__mylikeLastListAt = 8000;
+  h.advance(4000);
+  assert.equal(ended(), false);
+  h.advance(1000);
+  assert.equal(ended(), true);
 });

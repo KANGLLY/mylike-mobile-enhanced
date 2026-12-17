@@ -20,9 +20,9 @@ export function scrubRatio(startRatio: number, translationX: number, trackWidth:
   return Math.max(0, Math.min(1, clampedStart + translationX / trackWidth));
 }
 
-export function SeekRail({ enabled, seconds, duration, paused, clear, bottom = 0, native, onBegin, onCommit, onCancel }: {
+export function SeekRail({ enabled, seconds, duration, paused, clear, bottom = 0, hitExpand = 0, showHitArea = false, native, onBegin, onCommit, onCancel }: {
   enabled: boolean; seconds: number; duration: number; paused: boolean; clear: boolean;
-  bottom?: number; native?: PagerGesture; onBegin: () => void; onCommit: (seconds: number) => void; onCancel: () => void;
+  bottom?: number; hitExpand?: number; showHitArea?: boolean; native?: PagerGesture; onBegin: () => void; onCommit: (seconds: number) => void; onCancel: () => void;
 }) {
   const width = useSharedValue(1);
   const drag = useSharedValue(false);
@@ -81,13 +81,19 @@ export function SeekRail({ enabled, seconds, duration, paused, clear, bottom = 0
   });
 
   const visible = scrubbing || !clear && (paused || duration > 15);
-  const extraPad = Math.min(14, Math.max(0, bottom));
+  const expand = Math.max(0, Math.min(80, hitExpand));
+  const extraPad = Math.min(Math.max(0, bottom), 14 + Math.round(expand * 0.35));
+  const hitHeight = 60 + extraPad + expand;
 
   return (
     <GestureDetector gesture={pan}>
       <Animated.View
         accessibilityLabel="拖动调整播放进度"
-        style={[styles.hit, { bottom: bottom - extraPad, height: 60 + extraPad, paddingBottom: 8 + extraPad }]}
+        style={[
+          styles.hit,
+          { bottom: bottom - extraPad, height: hitHeight, paddingBottom: 8 + extraPad },
+          showHitArea && styles.hitPreview,
+        ]}
         onLayout={e => { width.value = Math.max(1, e.nativeEvent.layout.width - 24); }}
       >
         {scrubbing && (
@@ -109,7 +115,8 @@ export function SeekRail({ enabled, seconds, duration, paused, clear, bottom = 0
 }
 
 const styles = StyleSheet.create({
-  hit: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 60, justifyContent: 'flex-end', paddingHorizontal: 12, paddingBottom: 8 },
+  hit: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 60, justifyContent: 'flex-end', paddingHorizontal: 12, paddingBottom: 8, zIndex: 2 },
+  hitPreview: { backgroundColor: '#fc2f5626', borderTopWidth: 1, borderBottomWidth: 1, borderColor: '#fc2f5688' },
   trackWrap: { height: 14, justifyContent: 'center' },
   track: { height: 1.5, backgroundColor: '#ffffff45', borderRadius: 3, overflow: 'hidden' },
   wide: { height: 3 },

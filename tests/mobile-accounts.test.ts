@@ -42,7 +42,7 @@ test('invalid and duplicate IDs cannot overwrite another account or choose a dat
 function content() {
   const { sqlite } = memory();
   sqlite.exec(`CREATE TABLE library_works(id TEXT PRIMARY KEY,title TEXT,author TEXT,published_at INTEGER,kind TEXT,cover_url TEXT,source_order INTEGER);
-    CREATE TABLE library_memberships(source TEXT,work_id TEXT,PRIMARY KEY(source,work_id));
+    CREATE TABLE library_memberships(source TEXT,work_id TEXT,order_run INTEGER DEFAULT 0,position INTEGER,PRIMARY KEY(source,work_id));
     CREATE TABLE library_folders(id TEXT PRIMARY KEY,title TEXT,exported_at INTEGER);
     CREATE TABLE library_folder_works(folder_id TEXT,work_id TEXT,PRIMARY KEY(folder_id,work_id));
     CREATE TABLE review_bookmark(singleton INTEGER PRIMARY KEY,queue TEXT,work_id TEXT,point_kind TEXT,point_value REAL);`);
@@ -56,7 +56,7 @@ function content() {
     withExclusiveTransactionAsync: async (action: (tx: unknown) => Promise<void>) => { sqlite.exec('BEGIN'); try { await action(native); sqlite.exec('COMMIT'); } catch (failure) { sqlite.exec('ROLLBACK'); throw failure; } },
   } as unknown as SQLiteDatabase;
   const store = createStore({ open: async () => native, mergeLibrary: async () => { throw new Error('Not used'); }, countDuplicates: async () => 0 });
-  const seed = (id: string) => { sqlite.prepare('INSERT INTO library_works VALUES(?,?,?,?,?,?,?)').run(id, '作品', '作者', 1, 'video', null, null); sqlite.prepare('INSERT INTO library_memberships VALUES(?,?)').run('likes', id); };
+  const seed = (id: string) => { sqlite.prepare('INSERT INTO library_works VALUES(?,?,?,?,?,?,?)').run(id, '作品', '作者', 1, 'video', null, null); sqlite.prepare('INSERT INTO library_memberships(source,work_id) VALUES(?,?)').run('likes', id); };
   return { store, seed, sqlite };
 }
 test('independent stores isolate the same work, folders, search, progress and delayed writes across account switches', async () => {

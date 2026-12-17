@@ -1,11 +1,11 @@
-import { librarySchema, duplicateCount as countImportedDuplicates, mergeLibrary as mergeImportedLibrary } from './library-data';
+import { librarySchema, membershipOrder, migrateMembershipOrder, duplicateCount as countImportedDuplicates, mergeLibrary as mergeImportedLibrary } from './library-data';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import type { LibraryFilter, LibraryFolder, LibraryImport, LibrarySource, LibraryWork } from './library-format';
 import { publicationBounds, type PublicationPeriod } from './library-period';
 
 export const LIBRARY_PAGE_SIZE = 60;
-const workColumns = 'id,title,author,published_at AS publishedAt,kind,cover_url AS coverUrl,source_order AS sourceOrder';
-const workOrder = 'published_at DESC,id DESC';
+const workColumns = 'id,title,author,published_at AS publishedAt,kind,cover_url AS coverUrl';
+const memberFrom = 'FROM library_works JOIN library_memberships membership ON membership.work_id=library_works.id';
 const publicationMonth = "strftime('%Y-%m', published_at / 1000.0, 'unixepoch', '+8 hours')";
 
 export type LibraryScope = {
@@ -30,6 +30,7 @@ export function openLibrary(name = 'mylike-mobile.db'): Promise<SQLiteDatabase> 
     const db = await openDatabaseAsync(name);
     try {
       await db.execAsync(librarySchema);
+      await migrateMembershipOrder(db);
       return db;
     } catch (error) {
       await db.closeAsync().catch(() => {});
@@ -51,7 +52,7 @@ export async function mergeLibrary(file: LibraryImport, db?: SQLiteDatabase): Pr
 }
 
 function libraryFilter({ source, folderId, search, filter, period }: LibraryScope) {
-  const parts = ['EXISTS(SELECT 1 FROM library_memberships WHERE source=? AND work_id=library_works.id)'];
+  const parts = ['membership.source=?'];
   const values: (string | number)[] = [source];
   if (source === 'favorites' && folderId !== null) {
     parts.push('EXISTS(SELECT 1 FROM library_folder_works WHERE folder_id=? AND work_id=library_works.id)');
@@ -81,11 +82,11 @@ export async function readLibraryPage(scope: LibraryScope, offset: number) {
   const db = await openLibrary();
   const { where, values } = libraryFilter(scope);
   const items = await db.getAllAsync<LibraryWork>(
-    `SELECT ${workColumns} FROM library_works ${where} ORDER BY ${workOrder} LIMIT ? OFFSET ?`,
+    `SELECT ${workColumns},membership.position AS sourceOrder ${memberFrom} ${where} ORDER BY ${membershipOrder},id DESC LIMIT ? OFFSET ?`,
     [...values, LIBRARY_PAGE_SIZE, offset],
   );
   const count = offset === 0
-    ? await db.getFirstAsync<{ total: number }>(`SELECT count(*) AS total FROM library_works ${where}`, values)
+    ? await db.getFirstAsync<{ total: number }>(`SELECT count(*) AS total ${memberFrom} ${where}`, values)
     : null;
   return { items, total: count?.total ?? null };
 }
@@ -94,7 +95,7 @@ export async function readPublicationDates(scope: LibraryScope): Promise<Publica
   const db = await openLibrary();
   const { where, values } = libraryFilter({ ...scope, period: null });
   const rows = await db.getAllAsync<{ month: string | null }>(
-    `SELECT DISTINCT ${publicationMonth} AS month FROM library_works ${where} ORDER BY month DESC`, values,
+    `SELECT DISTINCT ${publicationMonth} AS month ${memberFrom} ${where} ORDER BY month DESC`, values,
   );
   const years = new Map<number, number[]>();
   let unknown = false;
@@ -128,7 +129,7 @@ export async function readReviewQueue(scope: LibraryScope, mode: ReviewQueue['mo
   const db = await openLibrary();
   const { where, values } = libraryFilter(scope);
   const rows = await db.getAllAsync<{ id: string }>(
-    `SELECT id FROM library_works ${where} ORDER BY ${workOrder}`, values,
+    `SELECT id ${memberFrom} ${where} ORDER BY ${membershipOrder},id DESC`, values,
   );
   const ids = rows.map(({ id }) => id);
   return { ids: mode === 'shuffle' ? shuffleWorkIds(ids) : ids, mode };
@@ -136,7 +137,7 @@ export async function readReviewQueue(scope: LibraryScope, mode: ReviewQueue['mo
 
 export async function readLibraryWork(id: string) {
   const db = await openLibrary();
-  return db.getFirstAsync<LibraryWork>(`SELECT ${workColumns} FROM library_works WHERE id = ?`, id);
+  return db.getFirstAsync<LibraryWork>(`SELECT ${workColumns},source_order AS sourceOrder FROM library_works WHERE id = ?`, id);
 }
 
 export async function readReviewBookmark(): Promise<ReviewBookmark | null> {

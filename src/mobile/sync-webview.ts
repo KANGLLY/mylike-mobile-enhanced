@@ -258,7 +258,9 @@ iv=setInterval(function(){
   if (scrollRunId !== window.__mylikeScrollRunId) return;
   if (ctrl.paused) return;
   push();
-  if(++ctrl.n>${max}){
+  // The initial page can take longer to render than the entire top-scan
+  // scroll budget. The native idle/total timers still bound page loading.
+  if(window.__mylikeLastListAt && ++ctrl.n>${max}){
     try{window.ReactNativeWebView.postMessage(JSON.stringify({__mylikeScrollEnd:true,op:'${opKind}'}));}catch(e){}
     cleanupScroll();
   }

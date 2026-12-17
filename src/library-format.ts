@@ -22,10 +22,13 @@ export type LibraryWork = {
   kind: WorkKind;
   coverUrl: string | null;
   sourceOrder: number | null;
+  actionWindow?: [number, number];
 };
 export type LibraryImport = {
   version: 2 | 3;
   exportedAt: number;
+  // Internal only. All batches of a resumed scan share the original list order.
+  orderRun?: number;
   source: LibrarySource;
   sourceLabel: string;
   works: LibraryWork[];
@@ -106,7 +109,7 @@ export function decodeLibrary(text: string): LibraryImport {
           publishedAt,
           kind,
           coverUrl: allowedCover(row.coverUrl),
-          sourceOrder: version === 2 ? index : null,
+          sourceOrder: index,
         });
       }
     } catch (error) {

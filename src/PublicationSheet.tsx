@@ -18,7 +18,8 @@ function Choice({ label, selected, onPress, year }: {
   );
 }
 
-export function PublicationSheet({ scope, onApply, onClose, loadDates }: {
+export function PublicationSheet({ scope, onApply, onClose, loadDates, label = '发布时间' }: {
+  label?: string;
   scope: LibraryScope; onApply: (period: PublicationPeriod) => void; onClose: () => void;
   loadDates?: () => Promise<PublicationDates>;
 }) {
@@ -46,13 +47,13 @@ export function PublicationSheet({ scope, onApply, onClose, loadDates }: {
   return (
     <Modal transparent visible animationType="fade" onRequestClose={onClose}>
       <View style={styles.overlay}>
-        <Pressable accessibilityRole="button" accessibilityLabel="关闭发布时间筛选" style={StyleSheet.absoluteFill}
+        <Pressable accessibilityRole="button" accessibilityLabel={`关闭${label}筛选`} style={StyleSheet.absoluteFill}
           onPress={onClose} />
         <SafeAreaView edges={['bottom', 'left', 'right']} style={styles.sheet} accessibilityViewIsModal>
           <View style={styles.heading}>
             <View>
-              <Text accessibilityRole="header" style={styles.title}>发布时间</Text>
-              <Text style={styles.note}>按北京时间划分年月</Text>
+              <Text accessibilityRole="header" style={styles.title}>{label}</Text>
+              <Text style={styles.note}>{label === '发布时间' ? '按北京时间划分年月' : '按北京时间，含估算月份。跨月归入未知'}</Text>
             </View>
             <Choice label="关闭" onPress={onClose} />
           </View>
@@ -68,7 +69,7 @@ export function PublicationSheet({ scope, onApply, onClose, loadDates }: {
               <Choice label="重试" onPress={() => setAttempt((value) => value + 1)} />
             </View>
           ) : !dates ? <ActivityIndicator accessibilityLabel="正在读取可选日期" />
-            : dates.years.length === 0 ? <Text style={styles.note}>当前结果里没有已知的发布时间。</Text> : (
+            : dates.years.length === 0 ? <Text style={styles.note}>当前结果里没有已知的{label}。</Text> : (
               <>
                 <FlatList data={dates.years} horizontal keyExtractor={(entry) => String(entry.year)}
                   initialScrollIndex={Math.max(0, yearIndex)} showsHorizontalScrollIndicator={false} extraData={year}

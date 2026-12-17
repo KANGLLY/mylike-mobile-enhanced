@@ -1,3 +1,5 @@
+import type { LibraryImport } from '../library-format.ts';
+
 // Build a JSON file in the exact "mylike.library" schema the desktop MyLike
 // app imports (likes = version 2, order desktop-liked, source douyin.likes).
 // Pure module (no React Native imports) so it can be unit-tested with node:test.
@@ -20,6 +22,10 @@ type ExportItem = {
 };
 
 export function buildLikesLibrary(works: ExportWork[], now: number = Date.now()): string {
+  return buildCollectionLibrary(works, null, now);
+}
+
+export function buildCollectionLibrary(works: ExportWork[], folders: LibraryImport['folders'] | null, now = Date.now()): string {
   const seen = new Set<string>();
   const items: ExportItem[] = [];
   for (const work of works) {
@@ -31,18 +37,26 @@ export function buildLikesLibrary(works: ExportWork[], now: number = Date.now())
       title: typeof work.title === 'string' ? work.title : '',
       author: typeof work.author === 'string' ? work.author : '',
       kind,
-      publishedAt: work.publishedAt && Number.isFinite(work.publishedAt) ? new Date(work.publishedAt).toISOString() : null,
+      publishedAt: work.publishedAt !== null && Number.isFinite(work.publishedAt) ? new Date(work.publishedAt).toISOString() : null,
       coverUrl: work.coverUrl ?? null,
     });
   }
+  const favorites = folders !== null;
+  const order = new Map(favorites ? items.map((item, index) => [item.id, index] as const) : []);
   const payload = {
     format: 'mylike.library',
-    version: 2,
+    version: favorites ? 3 : 2,
     exportedAt: new Date(now).toISOString(),
-    source: { label: '抖音点赞', kind: 'douyin.likes' },
-    order: 'desktop-liked',
+    source: favorites ? { label: '抖音收藏', kind: 'douyin.favorites' } : { label: '抖音点赞', kind: 'douyin.likes' },
+    order: favorites ? 'desktop-favorites' : 'desktop-liked',
     items,
-    folders: [],
+    folders: (folders ?? []).map(({ id, title, workIds }) => ({
+      // Imported folders already have 64 hex digits. Device folders use a
+      // local: prefix plus a random 128-bit ID, kept stable across exports.
+      id: id.startsWith('local:') ? id.slice(6).padStart(64, '0') : id,
+      title,
+      workIds: workIds.filter(id => seen.has(id)).sort((a, b) => order.get(a)! - order.get(b)!),
+    })),
   };
   return JSON.stringify(payload, null, 2);
 }

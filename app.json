@@ -2,7 +2,7 @@
   "expo": {
     "name": "MyLike",
     "slug": "mylike-guest-player",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "orientation": "default",
     "userInterfaceStyle": "light",
     "platforms": [
@@ -12,11 +12,11 @@
     "icon": "./assets/icons/ios/classic.png",
     "ios": {
       "bundleIdentifier": "com.mylike.replay",
-      "buildNumber": "5"
+      "buildNumber": "6"
     },
     "android": {
       "package": "com.mylike.replay",
-      "versionCode": 5,
+      "versionCode": 6,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icons/android/classic-fg.png",
         "backgroundColor": "#302028"

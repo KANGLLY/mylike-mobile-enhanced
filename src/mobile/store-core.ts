@@ -1,5 +1,6 @@
-import type { LibraryImport } from '../library-format.ts';
-import { effectiveLike, effectiveSave, folderSelect, mobileSchema, parseSession, queueQuery, workFrom, workSelect, whereScope, type Point, type Scope, type Session, type Work } from './model.ts';
+import type { ExportWork } from './export-likes-format.ts';
+import type { LibraryImport, LibrarySource } from '../library-format.ts';
+import { effectiveLike, effectiveSave, folderSelect, mobileSchema, orderedQuery, parseSession, queueQuery, workFrom, workSelect, type Point, type Scope, type Session, type Work } from './model.ts';
 import * as local from './local-data.ts';
 import type { QueryDb, Continuation, SaveUndo } from './local-data.ts';
 import type { SQLiteDatabase } from 'expo-sqlite';
@@ -18,16 +19,21 @@ export function createStore({ open, mergeLibrary, countDuplicates }: StoreDepend
   }
   function importCollection(library: LibraryImport) { return write(async () => mergeLibrary(library, await database())); }
   function database() {
-    return ready ??= open().then(async db => { await db.execAsync(mobileSchema); return db; }).catch(error => { ready = undefined; throw error; });
+    return ready ??= open().then(async db => {
+      await db.execAsync(mobileSchema);
+      const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(mobile_action_order)');
+      if (!columns.some(c => c.name === 'acted_at')) await db.execAsync('ALTER TABLE mobile_action_order ADD COLUMN acted_at INTEGER');
+      return db; }).catch(error => { ready = undefined; throw error; });
   }
   function transaction<T>(action: (db: QueryDb) => Promise<T>) { return write(async () => { let result: T; await (await database()).withExclusiveTransactionAsync(async tx => { result = await action(queries(tx)); }); return result!; }); }
   const from = workFrom;
   const normalize = <T extends Work>(work: T): T => ({ ...work, liked: Boolean(work.liked), saved: Boolean(work.saved) });
   async function page(scope: Scope, offset = 0, limit = 60) {
     await pendingWrites;
-    const db = await database(); const query = whereScope(scope);
-    const items = await db.getAllAsync<Work>(`${workSelect} ${query.where} ORDER BY w.published_at DESC,w.id DESC LIMIT ? OFFSET ?`, [...query.values, Math.max(60, Math.floor(limit)), offset]);
-    const total = offset === 0 ? (await db.getFirstAsync<{ n: number }>(`SELECT count(*) n ${from} ${query.where}`, query.values))?.n ?? 0 : null;
+    const db = await database(); const query = orderedQuery(scope, 'count');
+    const ordered = orderedQuery(scope, 'works');
+    const items = await db.getAllAsync<Work>(`${ordered.sql} LIMIT ? OFFSET ?`, [...ordered.values, Math.max(60, Math.floor(limit)), offset]);
+    const total = offset === 0 ? (await db.getFirstAsync<{ n: number }>(query.sql, query.values))?.n ?? 0 : null;
     return { items: items.map(normalize), total };
   }
   async function queueIds(scope: Scope) {
@@ -38,6 +44,7 @@ export function createStore({ open, mergeLibrary, countDuplicates }: StoreDepend
   async function work(id: string) { await pendingWrites; const row = await (await database()).getFirstAsync<Work>(`${workSelect} WHERE w.id=?`, id); return row ? normalize(row) : null; }
   function mark(id: string, key: 'liked' | 'saved', value: boolean) { return transaction(async db => {
     if (key === 'saved') return local.setSaved(db, id, value);
+    if (value) await local.recordAction(db, id, 'likes');
     await db.runAsync('INSERT INTO mobile_marks(work_id,liked) SELECT ?,? WHERE EXISTS(SELECT 1 FROM library_works WHERE id=?) ON CONFLICT(work_id) DO UPDATE SET liked=excluded.liked', [id, value ? 1 : 0, id]); return null;
   }); }
   function undoSaved(undo: SaveUndo) { return transaction(db => local.undoSaved(db, undo)); }
@@ -75,12 +82,32 @@ export function createStore({ open, mergeLibrary, countDuplicates }: StoreDepend
       `SELECT count(*) AS 'all',COALESCE(sum(${effectiveLike}),0) AS likes,COALESCE(sum(${effectiveSave}),0) AS favorites ${from}`,
     ) ?? { all: 0, likes: 0, favorites: 0 };
   }
-  async function likedExportRows() {
-    await pendingWrites;
-    return (await (await database()).getAllAsync<{ id: string; title: string; author: string; publishedAt: number | null; kind: string; coverUrl: string | null }>(
-      `SELECT w.id,w.title,w.author,w.published_at AS publishedAt,w.kind,w.cover_url AS coverUrl ${from} WHERE ${effectiveLike}=1 ORDER BY w.published_at DESC,w.id DESC`,
-    ));
+  function exportCollection(source: LibrarySource) {
+    return transaction(async db => {
+      const query = orderedQuery({ source }, 'export');
+      const rows = await db.getAllAsync<ExportWork>(query.sql, query.values);
+      const folders: LibraryImport['folders'] = [];
+      if (source === 'favorites') {
+        const links = await db.getAllAsync<{ id: string; title: string; work_id: string | null }>(`
+          SELECT f.id,f.title,b.work_id FROM (${folderSelect}) f LEFT JOIN (
+            SELECT folder_id,work_id FROM mobile_folder_memberships
+            UNION
+            SELECT folder_id,work_id FROM library_folder_works b
+              WHERE NOT EXISTS(SELECT 1 FROM mobile_group_resets r WHERE r.work_id=b.work_id)
+          ) b ON b.folder_id=f.id ORDER BY f.id`);
+        for (const link of links) {
+          let folder = folders[folders.length - 1];
+          if (folder?.id !== link.id) {
+            folder = { id: link.id, title: link.title, workIds: [] };
+            folders.push(folder);
+          }
+          if (link.work_id) folder.workIds.push(link.work_id);
+        }
+      }
+      return { rows, folders };
+    });
   }
+  async function likedExportRows() { return (await exportCollection('likes')).rows; }
   async function readState(key: string) { await pendingWrites; return (await (await database()).getFirstAsync<{ value: string }>('SELECT value FROM mobile_state WHERE key=?', key))?.value ?? null; }
   function writeState(key: string, value: unknown) { return write(async () => { await (await database()).runAsync('INSERT INTO mobile_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value)); }); }
   async function readBookmark(key: string): Promise<string | null> {
@@ -103,17 +130,25 @@ export function createStore({ open, mergeLibrary, countDuplicates }: StoreDepend
     });
   }); }
   async function writeBookmarkPoint(key: string, id: string, point: Point | null) { await write(async () => { await (await database()).runAsync('INSERT INTO mobile_state(key,value) SELECT ?,? WHERE EXISTS(SELECT 1 FROM library_works WHERE id=?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', `point:${key}`, JSON.stringify({ id, point }), id); }); }
+  async function actionDate(id: string, source: LibrarySource) {
+    await pendingWrites;
+    return (await database()).getFirstAsync<{ local: number; acted: number | null; earliest: number | null; latest: number | null }>(
+      `SELECT action.seq IS NOT NULL local, action.acted_at acted, membership.time_from earliest, membership.time_to latest
+       FROM library_works w LEFT JOIN mobile_action_order action ON action.work_id=w.id AND action.source=?
+       LEFT JOIN library_memberships membership ON membership.work_id=w.id AND membership.source=? WHERE w.id=?`,
+      source, source, id);
+  }
   async function dates(scope: Scope) {
     await pendingWrites;
-    const query = whereScope(scope, true);
-    const rows = await (await database()).getAllAsync<{ value: string | null }>(`SELECT DISTINCT strftime('%Y-%m',w.published_at/1000.0,'unixepoch','+8 hours') value ${from} ${query.where} ORDER BY value DESC`, query.values);
+    const query = orderedQuery(scope, 'dates');
+    const rows = await (await database()).getAllAsync<{ value: string | null }>(query.sql, query.values);
     const years = new Map<number, number[]>();
     for (const { value } of rows) if (value) { const [year, month] = value.split('-').map(Number); years.set(year, [...(years.get(year) ?? []), month]); }
     return { years: [...years].map(([year, months]) => ({ year, months })), unknown: rows.some(row => row.value === null) };
   }
 
   async function duplicateCount(library: LibraryImport) { await pendingWrites; return countDuplicates(library, await database()); }
-  return { database, importCollection, duplicateCount, page, queueIds, work, mark, undoSaved, folders, groups, createFolder, editFolder, assignGroups, resetLocal, searches, addSearch, removeSearch, visit, updateWatchPoint, continuation, history, historyIds, removeHistory, databaseBytes, accountOverview, clearLibrary, counts, likedExportRows, readState, writeState, readBookmark, writeBookmarkQueue, writeBookmarkPoint, dates };
+  return { database, importCollection, duplicateCount, page, queueIds, work, mark, undoSaved, folders, groups, createFolder, editFolder, assignGroups, resetLocal, searches, addSearch, removeSearch, visit, updateWatchPoint, continuation, history, historyIds, removeHistory, databaseBytes, accountOverview, clearLibrary, counts, exportCollection, likedExportRows, readState, writeState, readBookmark, writeBookmarkQueue, writeBookmarkPoint, dates, actionDate };
 }
 export type MobileStore = ReturnType<typeof createStore>;
 export type HistoryWork = Work & { watchedAt: number; pointKind: string | null; pointValue: number | null };

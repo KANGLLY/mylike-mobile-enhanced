@@ -1,8 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useIsFocused } from '@react-navigation/native';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, FlatList, Image, Modal, Pressable, StatusBar, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import { GestureDetector, GestureHandlerRootView, usePanGesture } from 'react-native-gesture-handler';
+import { ActivityIndicator, Alert, AppState, BackHandler, FlatList, Image, Modal, Pressable, ScrollView, StatusBar, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { GestureDetector, GestureHandlerRootView, useNativeGesture, usePanGesture } from 'react-native-gesture-handler';
 import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import * as ScreenOrientation from 'expo-screen-orientation';
@@ -13,7 +13,7 @@ import { useMobile } from './context';
 import { useDouyinSession } from './douyin-session';
 import { LibraryScreen, type OpenQueue } from './LibraryScreen';
 import { MediaSlot, type MediaControl, type MediaInfo } from './Media';
-import { rates, type Scope, type Session, type Source } from './model';
+import { channelOrder, channelRanges, type Scope, type Session, type Source } from './model';
 import { SeekRail } from './SeekRail';
 import { DanmakuOverlay } from './Danmaku';
 import { saveWorkMedia, type SaveKind } from './save-media';
@@ -32,21 +32,38 @@ import { useSession } from './useSession';
 import type { PagerGesture, PagerHandle } from './player-types';
 import { FeedPager } from './FeedPager';
 import { ActionSheet } from './ActionSheet';
+import { CommentButton } from './CommentButton';
+import { DouyinOptionsSheet } from './DouyinOptionsSheet';
 import { ShareActions } from './WorkActions';
 import { usePrefetch } from './usePrefetch';
 import { createPlaybackHandoff } from './playback';
 
 type Side = 'feed' | 'author';
 const emptyInfo: MediaInfo = { id: '', work: null, data: null, error: '', photos: 1, hasLive: false, musicUnavailable: false, livePhase: 'none', duration: 0 };
+function ScrollableCaption({ text, maxHeight, native }: { text: string; maxHeight: number; native?: PagerGesture }) {
+  const scrollGesture = useNativeGesture({ disallowInterruption: true, block: native });
+  return (
+    <GestureDetector gesture={scrollGesture}>
+      <ScrollView
+        nestedScrollEnabled
+        showsVerticalScrollIndicator={false}
+        style={[styles.captionScroll, { maxHeight }]}
+        contentContainerStyle={styles.captionScrollContent}
+      >
+        <Text style={styles.description}>{text}</Text>
+      </ScrollView>
+    </GestureDetector>
+  );
+}
 function QueueRow({ id, index, active, onPress }: { id: string; index: number; active: boolean; onPress: () => void }) {
   const { store } = useMobile(); const { work: readWork } = store;
   const [title, setTitle] = useState(id);
   useEffect(() => { let alive = true; void readWork(id).then(value => { if (alive && value) setTitle(value.title || id); }).catch(() => {}); return () => { alive = false; }; }, [id]);
   return <Pressable onPress={onPress} accessibilityState={{ selected: active }} style={[styles.queueItem, active && { backgroundColor: '#49313e' }]}><Text numberOfLines={1} style={ui.text}>{index + 1} · {title}</Text></Pressable>;
 }
-export function FeedScreen({ source = 'all', visible = true, initial, scope: suppliedScope, sessionKey, title, bottomInset = 0, onSource, onImport, onOpen, onBack, onOverlay, onTemporaryClear }: {
+export function FeedScreen({ source = 'all', visible = true, initial, scope: suppliedScope, sessionKey, title, bottomInset = 0, onSource, onLocalSync, onImport, onOpen, onBack, onOverlay, onTemporaryClear }: {
   source?: Source; visible?: boolean; initial?: Session; scope?: Scope; sessionKey?: string; title?: string; bottomInset?: number;
-  onSource?: (value: Source) => void; onImport: () => void; onOpen: OpenQueue; onBack?: () => void; onOverlay?: (value: boolean) => void; onTemporaryClear?: (value: boolean) => void;
+  onSource?: (value: Source) => void; onLocalSync?: () => void; onImport: () => void; onOpen: OpenQueue; onBack?: () => void; onOverlay?: (value: boolean) => void; onTemporaryClear?: (value: boolean) => void;
 }) {
   const window = useWindowDimensions(); const insets = useSafeAreaInsets(); const focused = useIsFocused();
   const [viewport, setViewport] = useState({ width: 0, height: 0 }); const width = viewport.width || window.width; const height = viewport.height;
@@ -54,19 +71,25 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   const playbackHeight = mediaAreaHeight(height, insets.bottom, bottomInset, preferences.clear);
   const chrome = feedChrome(playbackHeight, { ...insets, bottom: 0 });
   const isDetail = !onSource;
-  const activePeriods = !isDetail ? preferences.homeRanges[source] : undefined;
-  const hasRangeFilter = Boolean(activePeriods?.length);
+  const order = channelOrder(source, preferences);
+  const positions = !isDetail && order === 'action' ? preferences.positionRanges[source] : undefined;
+  const activePeriods = !isDetail && !positions ? channelRanges(source, preferences)[source] : undefined;
+  const hasRangeFilter = Boolean(positions || activePeriods?.length);
+  const rangeSummary = positions ? `第${positions.start}–${positions.end ?? '末'}条` : formatRangeSummary(activePeriods);
   const seekOffset = isDetail ? preferences.detailSeekOffset : preferences.seekOffset;
   const captionOffset = isDetail ? preferences.detailCaptionOffset : preferences.captionOffset;
   const toolbarOffset = isDetail ? preferences.detailToolbarOffset : preferences.toolbarOffset;
+  const commentOffset = isDetail ? preferences.detailCommentOffset : preferences.commentOffset;
   const seekBottom = Math.max(0, chrome.bottom + seekOffset);
   const captionLayout = { bottom: Math.max(4, chrome.captionBottom + captionOffset), left: chrome.left, right: Math.max(70, insets.right + 62) };
   const toolbarLayout = { bottom: Math.max(12, chrome.toolbarBottom + toolbarOffset), right: chrome.right, gap: chrome.gap };
+  const commentOnLeft = preferences.commentButtonSide === 'left';
+  const leftCommentLayout = { bottom: Math.max(12, chrome.toolbarBottom + 132 + commentOffset), left: Math.max(7, insets.left + 7) };
   const scope = useMemo<Scope>(
-    () => suppliedScope ?? (activePeriods?.length ? { source, periods: activePeriods } : { source }),
-    [suppliedScope, source, activePeriods],
+    () => suppliedScope ?? { source, order, periods: activePeriods, positions },
+    [suppliedScope, source, order, activePeriods, positions],
   );
-  const playback = useSession(sessionKey ?? `home:${source}`, scope, initial, title || (source === 'all' ? '推荐' : source === 'likes' ? '喜欢' : '收藏'));
+  const playback = useSession(sessionKey ?? (source === 'all' ? 'home:all' : `home:${source}:${order}`), scope, initial, title || (source === 'all' ? '推荐' : source === 'likes' ? '喜欢' : '收藏'));
   const { session, version, loading, error, checkpoint, moveTo, refresh, reshuffle, watch, suspend, deferWrites } = playback;
   const [moving, setMoving] = useState(false); const mounted = useRef(true);
   const movingRef = useRef(false); const deferredTime = useRef<{ id: string; seconds: number; duration: number } | null>(null);
@@ -91,7 +114,7 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   const [comments, setComments] = useState(false); const [panel, setPanel] = useState<'options' | 'queue' | 'share' | null>(null); const [avatarFailed, setAvatarFailed] = useState(false);
   const [commentsClosing, setCommentsClosing] = useState(false); const [commentCloseRequest, setCommentCloseRequest] = useState(0);
   const [groupId, setGroupId] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false); const [fullscreen, setFullscreen] = useState(false); const [danmakuSettings, setDanmakuSettings] = useState(false); const [layoutSettings, setLayoutSettings] = useState(false); const [rangeOpen, setRangeOpen] = useState(false); const [articleOpen, setArticleOpen] = useState(false); const [seekSeq, setSeekSeq] = useState(0);
+  const [saving, setSaving] = useState(false); const [fullscreen, setFullscreen] = useState(false); const [fullscreenStart, setFullscreenStart] = useState(0); const fullscreenTimeRef = useRef<(() => number) | null>(null); const [danmakuSettings, setDanmakuSettings] = useState(false); const [layoutSettings, setLayoutSettings] = useState(false); const [rangeOpen, setRangeOpen] = useState(false); const [articleOpen, setArticleOpen] = useState(false); const [seekSeq, setSeekSeq] = useState(0);
   const [foreground, setForeground] = useState(AppState.currentState !== 'background' && AppState.currentState !== 'inactive');
   const x = useSharedValue(0); const photoX = useSharedValue(0); const mediaHeight = useSharedValue(height); const heart = useSharedValue(0);
   const mediaTargetHeight = comments && !commentsClosing ? height * 0.3 : playbackHeight;
@@ -120,18 +143,22 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   const boosted = playbackStateId.current === id && (edgeHeld || boostLocked) && boostable;
   const mediaPaused = playbackStateId.current === id && paused && !(edgeHeld && boostable);
   const chromeHidden = preferences.clear || edgeHeld || seeking;
-  const playing = focused && visible && foreground && height > 0 && side === 'feed' && !importing && !loading && panel === null && !groupId;
+  const playing = focused && visible && foreground && height > 0 && side === 'feed' && !importing && !loading && panel === null && !groupId && !fullscreen;
   const interactive = playing && !comments && !seeking && !articleOpen;
   boostActive.current = interactive && !pinching;
   usePrefetch(session?.ids, session?.index ?? 0, interactive && !pinching);
   useEffect(() => { if (!playing) suspend(); }, [playing, suspend]);
   useEffect(() => { if (playing && (gallery || Boolean(article)) && readyId === id && current.data && !current.error) watch(id, { kind: 'gallery', value: photo }); }, [playing, gallery, article, readyId, id, current.data, current.error, photo, watch]);
   const dataRevision = useRef(revision);
+  const wasHidden = useRef(!visible || !focused);
   useEffect(() => {
     if (dataRevision.current === revision) return;
+    if (!isDetail && source !== 'all' && (!focused || !visible)) return;
+    const changedOffscreen = wasHidden.current;
     dataRevision.current = revision;
-    if (session && !session.ids.length) void refresh();
-  }, [revision, session, refresh]);
+    if (session && (!session.ids.length || (changedOffscreen && !isDetail && source !== 'all'))) void refresh();
+  }, [revision, session, refresh, focused, visible, isDetail, source]);
+  useEffect(() => { wasHidden.current = !visible || !focused; }, [visible, focused]);
   useLayoutEffect(() => {
     playbackStateId.current = id;
     setPaused(false); setEdgeHeld(false); setBoostLocked(false); setBoostTarget(false); setPinching(false); setSeeking(false); setReadyId(''); setAvatarFailed(false); setTime({ seconds: 0, duration: 0 });
@@ -225,15 +252,23 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   function retry() { setPaused(false); control.current?.retry(); }
   const openFullscreen = useCallback(() => {
     if (!videoUri) return;
+    const exactStart = control.current?.getTime?.() ?? time.seconds;
+    setFullscreenStart(Math.max(0, exactStart));
     setPaused(true);
     setFullscreen(true);
     void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
-  }, [videoUri]);
-  const closeFullscreen = useCallback(() => {
+  }, [videoUri, time.seconds]);
+  const closeFullscreen = useCallback((finalSeconds?: number) => {
+    const exact = typeof finalSeconds === 'number' && Number.isFinite(finalSeconds)
+      ? Math.max(0, finalSeconds)
+      : Math.max(0, fullscreenTimeRef.current?.() ?? fullscreenStart);
+    control.current?.seek?.(exact);
+    setTime(previous => ({ ...previous, seconds: exact }));
+    setSeekSeq(value => value + 1);
     setFullscreen(false);
     setPaused(false);
     void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
-  }, []);
+  }, [fullscreenStart]);
   async function doSave(kind: SaveKind) {
     if (!current.data || saving) return;
     setSaving(true);
@@ -251,25 +286,35 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
   const danmakuHeight = Math.max(40, mediaTargetHeight - danmakuTop);
   const renderChrome = (workId: string, active: boolean, native?: PagerGesture) => !active ? <View pointerEvents="none" style={StyleSheet.absoluteFill}>
     {!chromeHidden && previews[workId]?.work && <><View style={[styles.caption, captionLayout]}><Text style={styles.author}>@{previews[workId].work?.author}</Text><Text pointerEvents="none" numberOfLines={3} style={styles.description}>{previews[workId].work?.title}</Text></View>
+      {commentOnLeft && <View style={[styles.leftComment, leftCommentLayout]}><View style={styles.tool}><View style={ui.icon}><Ionicons name="chatbubble-ellipses" size={33} color="#fff" /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.comments, '评论')}</Text></View></View>}
       <View style={[styles.toolbar, toolbarLayout]}><View style={styles.avatar}><Text style={ui.text}>{previews[workId].work?.author.slice(0, 1)}</Text></View>
         <View style={styles.tool}><View style={ui.icon}><Ionicons name="heart" size={34} color={(marks[workId]?.liked ?? previews[workId].work?.liked) ? '#fc2f56' : '#fff'} /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.likes, '喜欢')}</Text></View>
-        <View style={styles.tool}><View style={ui.icon}><Ionicons name="chatbubble-ellipses" size={33} color="#fff" /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.comments, '评论')}</Text></View>
+        {!commentOnLeft && <View style={styles.tool}><View style={ui.icon}><Ionicons name="chatbubble-ellipses" size={33} color="#fff" /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.comments, '评论')}</Text></View>}
         <View style={styles.tool}><View style={ui.icon}><Ionicons name="star" size={34} color={(marks[workId]?.saved ?? previews[workId].work?.saved) ? '#ffc345' : '#fff'} /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.favorites, '收藏')}</Text></View>
         <View style={styles.tool}><View style={ui.icon}><Ionicons name="arrow-redo" size={33} color="#fff" /></View><Text style={styles.toolLabel}>{countLabel(previews[workId].data?.statistics?.shares, '分享')}</Text></View>
       </View></>}
   </View> : <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
     {preferences.danmaku && <DanmakuOverlay workId={workId} seconds={time.seconds} durationMs={Math.round((time.duration > 0 ? time.duration : current.duration) * 1000)} playing={playing && !mediaPaused} playbackRate={boosted ? 2 : preferences.rate} seekKey={seekSeq} width={width} height={danmakuHeight} top={danmakuTop} opacity={preferences.danmakuOpacity} fontSize={preferences.danmakuFontSize} speed={preferences.danmakuSpeed} lines={preferences.danmakuLines} />}
+    {!gallery && !article && <SeekRail native={native} enabled={playing && !comments && !pinching && !edgeHeld} seconds={time.seconds} duration={time.duration} paused={paused} clear={chromeHidden} bottom={seekBottom} hitExpand={preferences.seekHitExpand} showHitArea={layoutSettings}
+      onBegin={() => { setSeeking(true); setEdgeHeld(false); }} onCancel={() => setSeeking(false)}
+      onCommit={seconds => { control.current?.seek?.(seconds); setPaused(false); setSeeking(false); setSeekSeq(value => value + 1); }} />}
     {!comments && !chromeHidden && <>
       {article && <ArticleFeedChrome buttonText={article.buttonText} bottom={captionLayout.bottom + 54} onRead={() => setArticleOpen(true)} />}
-      <View style={[styles.caption, captionLayout]} pointerEvents="box-none"><Pressable onPress={() => openSide('author')}><Text style={styles.author}>@{author}</Text></Pressable>
-        {article ? <View style={styles.articleTagRow}><View style={styles.articleTagPill}><Ionicons name="document-text-outline" size={11} color="#fff" /><Text style={styles.articleTagText}>文章</Text></View>{formatRelativeTime(article.publishedAt) ? <Text style={styles.articleTimeText}>· {formatRelativeTime(article.publishedAt)}</Text> : null}{current.musicUnavailable ? <Text style={styles.articleTimeText}>· 配乐暂不可用</Text> : null}</View> : <>
-          <Text pointerEvents="none" numberOfLines={captionOpen ? undefined : 3} style={styles.description}>{captionText}</Text>
+      <View style={[styles.caption, captionLayout]} pointerEvents="box-none">
+        <Text pointerEvents="none" style={styles.author}>@{author}</Text>
+        {article ? <View pointerEvents="none" style={styles.articleTagRow}><View style={styles.articleTagPill}><Ionicons name="document-text-outline" size={11} color="#fff" /><Text style={styles.articleTagText}>文章</Text></View>{formatRelativeTime(article.publishedAt) ? <Text style={styles.articleTimeText}>· {formatRelativeTime(article.publishedAt)}</Text> : null}{current.musicUnavailable ? <Text style={styles.articleTimeText}>· 配乐暂不可用</Text> : null}</View> : <>
+          {!gallery && captionOpen ? (
+            <ScrollableCaption text={captionText} maxHeight={Math.max(120, Math.min(240, Math.round(playbackHeight * 0.34)))} native={native} />
+          ) : (
+            <Text pointerEvents="none" numberOfLines={3} style={styles.description}>{captionText}</Text>
+          )}
           {(captionText.length > 50 || captionText.split('\n').length > 3) && (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gallery ? '展开图文全文与评论区' : (captionOpen ? '收起文案' : '展开全部文案')}
               onPress={() => { if (gallery) setArticleOpen(true); else setCaptionOpen(value => !value); }}
               hitSlop={8}
+              style={styles.captionToggleBtn}
             >
               <Text style={styles.captionToggle}>{!gallery && captionOpen ? '收起' : '展开'}</Text>
             </Pressable>
@@ -277,10 +322,31 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
           {gallery && <Text pointerEvents="none" style={styles.note}>{current.livePhase === 'loading' ? '正在准备实况片段…' : current.hasLive ? '实况图集' : current.work?.kind === 'live-gallery' ? '当前页无可用实况片段' : '图集'}{current.musicUnavailable ? ' · 配乐暂不可用' : ''}</Text>}
         </>}
       </View>
+      {commentOnLeft && (
+        <View style={[styles.leftComment, leftCommentLayout]}>
+          <CommentButton
+            side="left"
+            label={countLabel(current.data?.statistics?.comments, '评论')}
+            longPressSwitchEnabled={preferences.commentLongPressSwitch}
+            native={native}
+            onPress={openComments}
+            onSwitchSide={() => { void setPreferences({ commentButtonSide: 'right' }); }}
+          />
+        </View>
+      )}
       <View style={[styles.toolbar, toolbarLayout]}>
         <Pressable accessibilityLabel="打开作者页" onPress={() => openSide('author')} style={styles.avatar}>{current.data?.authorAvatar && !avatarFailed ? <Image source={{ uri: current.data.authorAvatar, headers: mediaHeaders }} style={{ width: 42, height: 42, borderRadius: 21 }} onError={() => setAvatarFailed(true)} /> : <Text style={ui.text}>{author.slice(0, 1)}</Text>}</Pressable>
         <View style={styles.tool}><IconButton name="heart" label="切换本机喜欢" size={34} color={liked ? '#fc2f56' : '#fff'} onPress={() => { if (current.work) setMark(id, 'liked', !liked); }} /><Text style={styles.toolLabel}>{countLabel(current.data?.statistics?.likes, '喜欢')}</Text></View>
-        <View style={styles.tool}><IconButton name="chatbubble-ellipses" label="查看评论" size={33} onPress={openComments} /><Text style={styles.toolLabel}>{countLabel(current.data?.statistics?.comments, '评论')}</Text></View>
+        {!commentOnLeft && (
+          <CommentButton
+            side="right"
+            label={countLabel(current.data?.statistics?.comments, '评论')}
+            longPressSwitchEnabled={preferences.commentLongPressSwitch}
+            native={native}
+            onPress={openComments}
+            onSwitchSide={() => { void setPreferences({ commentButtonSide: 'left' }); }}
+          />
+        )}
         <View style={styles.tool}><IconButton name="star" label="切换本机收藏，长按管理收藏夹" size={34} color={saved ? '#ffc345' : '#fff'} onPress={() => { if (current.work) setMark(id, 'saved', !saved); }} onLongPress={() => { if (current.work) setGroupId(id); }} /><Text style={styles.toolLabel}>{countLabel(current.data?.statistics?.favorites, '收藏')}</Text></View>
         <View style={styles.tool}><IconButton name="arrow-redo" label="分享公开作品链接" size={33} onPress={() => setPanel('share')} /><Text style={styles.toolLabel}>{countLabel(current.data?.statistics?.shares, '分享')}</Text></View>
       </View>
@@ -291,9 +357,6 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
     {edgeHeld && boostable && <View pointerEvents="none" style={[styles.boostDrop, boostTarget && styles.boostDropArmed]}><Ionicons name={boostLocked ? 'lock-open-outline' : 'lock-closed-outline'} size={24} color="#fff" /><Text style={ui.text}>{boostTarget ? boostLocked ? '松手恢复正常' : '松手锁定 2×' : boostLocked ? '下滑恢复正常' : '下滑锁定 2×'}</Text></View>}
     {boostLocked && boostable && !edgeHeld && !comments && !chromeHidden && <Pressable accessibilityRole="button" accessibilityLabel="解除二倍速锁定" onPress={() => setBoostLocked(false)} style={[styles.boostBadge, { top: chrome.top + 52 }]}><Ionicons name="lock-closed" size={11} color="#ffffffc9" /><Text style={styles.boostLabel}>2× 已锁定</Text></Pressable>}
     {current.error && !edgeHeld && <View style={styles.failure}><Text style={ui.text}>{current.error}</Text><Button title="重试取链" onPress={retry} /></View>}
-    {!gallery && !article && <SeekRail native={native} enabled={playing && !comments && !pinching && !edgeHeld} seconds={time.seconds} duration={time.duration} paused={paused} clear={chromeHidden} bottom={seekBottom}
-      onBegin={() => { setSeeking(true); setEdgeHeld(false); }} onCancel={() => setSeeking(false)}
-      onCommit={seconds => { control.current?.seek?.(seconds); setPaused(false); setSeeking(false); setSeekSeq(value => value + 1); }} />}
   </View>;
   return <View style={styles.root} onLayout={event => { const { width, height } = event.nativeEvent.layout; setViewport(previous => previous.width === width && previous.height === height ? previous : { width, height }); }}>
     {focused && visible && <StatusBar barStyle="light-content" hidden={chromeHidden} />}
@@ -308,13 +371,13 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
           renderArticle={(art, coverUri, markReady, slotActive, slotPaused) => <ArticlePreviewCanvas article={art} coverUri={coverUri} width={width} height={mediaTargetHeight} active={slotActive} paused={slotPaused || articleOpen} onReady={markReady} />}
           onInfo={receiveInfo} onTime={receiveTime} onReady={ready} onEnd={next} onPause={pause} /></Animated.View>}
         renderChrome={renderChrome} /> : <View style={styles.empty}><ActivityIndicator color="#fff" /></View> : <View style={styles.empty}>
-          {loading ? <ActivityIndicator color="#fff" /> : <><Ionicons name="heart-outline" size={65} color="#fc2f56" /><Text style={[ui.title, { fontSize: 23 }]}>把喜欢，再喜欢一遍。</Text><Text style={ui.muted}>{hasRangeFilter ? '当前勾选的日期范围内暂无作品' : '当前频道暂无作品'}</Text>{hasRangeFilter && <Button title="调整日期范围" selected onPress={() => setRangeOpen(true)} />}<Button title="导入清单" selected={!hasRangeFilter} onPress={onImport} /><Button title="刷新当前频道" onPress={() => void refresh()} />{preferences.clear && <Button title="退出清屏" onPress={() => setPreferences({ clear: false })} />}</>}
+          {loading ? <ActivityIndicator color="#fff" /> : <><Ionicons name="heart-outline" size={65} color="#fc2f56" /><Text style={[ui.title, { fontSize: 23 }]}>把喜欢，再喜欢一遍。</Text><Text style={ui.muted}>{hasRangeFilter ? '当前轮播范围内暂无作品' : '当前频道暂无作品'}</Text>{hasRangeFilter && <Button title="调整轮播范围" selected onPress={() => setRangeOpen(true)} />}{onLocalSync && <Button title="手机本地登录并更新视频" selected={!hasRangeFilter} onPress={onLocalSync} />}<Button title="导入清单" selected={!hasRangeFilter && !onLocalSync} onPress={onImport} /><Button title="刷新当前频道" onPress={() => void refresh()} />{preferences.clear && <Button title="退出清屏" onPress={() => setPreferences({ clear: false })} />}</>}
         </View>}
       {!comments && !chromeHidden && <View pointerEvents="box-none" style={[styles.header, { top: chrome.top, left: Math.max(5, insets.left), right: Math.max(5, insets.right) }]}>
         {onBack
           ? <IconButton name="chevron-back" size={22} color="#ffffffb3" label="返回内容库" onPress={onBack} />
           : preferences.showHomeTopControls
-            ? <Pressable accessibilityRole="button" accessibilityLabel="筛选轮播年份与月份" onPress={() => setRangeOpen(true)} hitSlop={10} style={[styles.rangeToggle, hasRangeFilter && styles.rangeToggleOn]}>
+            ? <Pressable accessibilityRole="button" accessibilityLabel="筛选轮播范围" onPress={() => setRangeOpen(true)} hitSlop={10} style={[styles.rangeToggle, hasRangeFilter && styles.rangeToggleOn]}>
                 <Ionicons name="calendar-outline" size={13} color={hasRangeFilter ? '#ffffff' : '#ffffffb3'} />
                 <Text style={[styles.rangeToggleText, hasRangeFilter && styles.rangeToggleTextOn]}>{hasRangeFilter ? '已筛选' : '范围'}</Text>
               </Pressable>
@@ -366,38 +429,79 @@ export function FeedScreen({ source = 'all', visible = true, initial, scope: sup
         {comments && id && <CommentSheet key={id} workId={id} height={height * 0.7} closeRequest={commentCloseRequest} onClosing={beginCommentClose} onClose={closeComments} />}
       </GestureHandlerRootView>
     </Modal>
-    <Modal transparent visible={fullscreen} animationType="fade" onRequestClose={closeFullscreen}>
+    <Modal transparent visible={fullscreen} animationType="fade" onRequestClose={() => closeFullscreen()}>
       <View style={styles.fsRoot}>
-        <FullscreenVideo uri={videoUri} startSeconds={time.seconds} rate={preferences.rate} onClose={closeFullscreen} />
-        <Pressable accessibilityRole="button" accessibilityLabel="退出全屏" onPress={closeFullscreen} style={[styles.fsClose, { top: insets.top + 8, right: Math.max(8, insets.right) }]}><Ionicons name="close" size={26} color="#fff" /></Pressable>
+        {fullscreen && videoUri ? (
+          <FullscreenVideo
+            workId={id}
+            uri={videoUri}
+            startSeconds={fullscreenStart}
+            initialDuration={time.duration > 0 ? time.duration : current.duration}
+            rate={preferences.rate}
+            danmaku={preferences.danmaku}
+            danmakuOpacity={preferences.danmakuOpacity}
+            danmakuFontSize={preferences.danmakuFontSize}
+            danmakuSpeed={preferences.danmakuSpeed}
+            danmakuLines={preferences.danmakuLines}
+            timeGetterRef={fullscreenTimeRef}
+            onClose={closeFullscreen}
+          />
+        ) : null}
       </View>
     </Modal>
     <DanmakuSettings visible={danmakuSettings} onClose={() => setDanmakuSettings(false)} preferences={preferences} onChange={patch => setPreferences(patch)} />
     <LayoutSettings visible={layoutSettings} initialMode={isDetail ? 'detail' : 'home'} onClose={() => setLayoutSettings(false)} preferences={preferences} onChange={patch => setPreferences(patch)} />
     {!isDetail && <RangePickerSheet visible={rangeOpen} initialSource={source} onClose={() => setRangeOpen(false)} />}
-    <ActionSheet visible={panel !== null} title={panel === 'queue' ? '播放队列' : panel === 'share' ? '分享作品' : '播放选项'} onClose={() => setPanel(null)}>
-          {panel === 'queue' ? <><View style={styles.panelHeading}><Text style={ui.title}>播放队列 · {session?.ids.length ?? 0}</Text><Button title="返回" onPress={() => setPanel('options')} /></View>
-            <FlatList data={session?.ids ?? []} initialNumToRender={12} keyExtractor={item => item} style={{ maxHeight: height * 0.5 }}
-              renderItem={({ item, index }) => <QueueRow id={item} index={index} active={index === session?.index} onPress={() => { setPanel(null); moveTo(index); }} />} />
-          </> : panel === 'share' ? <ShareActions key={id} id={id} title={current.work?.title || current.data?.title || '抖音作品'} gallery={gallery} onShared={() => setPanel(null)} /> : <><View style={styles.options}>
-            <Button title={preferences.auto ? '自动连播：开' : '自动连播：关'} selected={preferences.auto} onPress={() => setPreferences({ auto: !preferences.auto })} />
-            <Button title={preferences.clear ? '退出清屏' : '清屏'} selected={preferences.clear} onPress={() => setPreferences({ clear: !preferences.clear })} />
-            {!isDetail && <Button title={hasRangeFilter ? `轮播范围(${formatRangeSummary(activePeriods)})` : '轮播范围'} selected={hasRangeFilter} onPress={() => { setPanel(null); setRangeOpen(true); }} />}
-            <Button title="弹幕设置" selected={preferences.danmaku} onPress={() => { setPanel(null); setDanmakuSettings(true); }} />
-            <Button title="界面高度" onPress={() => { setPanel(null); setLayoutSettings(true); }} />
-            <Button title="播放队列" onPress={() => setPanel('queue')} /><Button title="重新打乱" onPress={() => { setPanel(null); reshuffle(); }} /><Button title="重新取链" onPress={() => { setPanel(null); retry(); }} />
-          </View><View style={styles.options}>
-            {!gallery && videoUri ? <Button title="全屏播放" onPress={() => { setPanel(null); openFullscreen(); }} /> : null}
-            {current.data && 'candidates' in current.data && current.data.candidates.length > 0 && <Button title={saving ? '保存中…' : '保存视频'} disabled={saving} onPress={() => { void doSave('video'); }} />}
-            {current.data && 'images' in current.data && current.data.images.length > 0 && <Button title={saving ? '保存中…' : '保存图片'} disabled={saving} onPress={() => { void doSave('images'); }} />}
-            {current.data && current.data.musicCandidates && current.data.musicCandidates.length > 0 && <Button title={saving ? '保存中…' : '保存音频'} disabled={saving} onPress={() => { void doSave('audio'); }} />}
-          </View><Text style={ui.muted}>播放速度</Text><View style={styles.options}>{rates.map(rate => <Button key={rate} title={`${rate}×`} selected={preferences.rate === rate} onPress={() => { setBoostLocked(false); setPreferences({ rate }); }} />)}</View>
-            <Text style={ui.muted}>喜欢和收藏仅修改本机。评论可选择登录抖音后查看完整内容。</Text><Button title="继续播放" onPress={() => setPanel(null)} />
-          </>}
+    <DouyinOptionsSheet
+      visible={panel === 'options'}
+      workId={id}
+      actionDateSource={scope.orderSource ?? scope.source}
+      preferences={preferences}
+      isDetail={isDetail}
+      hasRangeFilter={hasRangeFilter}
+      rangeSummary={rangeSummary}
+      queueCount={session?.ids.length ?? 0}
+      canFullscreen={!gallery && Boolean(videoUri)}
+      canSaveVideo={Boolean(current.data && 'candidates' in current.data && current.data.candidates.length > 0)}
+      canSaveImages={Boolean(current.data && 'images' in current.data && current.data.images.length > 0)}
+      canSaveAudio={Boolean(current.data && current.data.musicCandidates && current.data.musicCandidates.length > 0)}
+      saving={saving}
+      onClose={() => setPanel(null)}
+      onSelectRate={rate => { setBoostLocked(false); void setPreferences({ rate }); }}
+      onToggleClear={() => { const nextClear = !preferences.clear; void setPreferences({ clear: nextClear }); if (nextClear) setPanel(null); }}
+      onToggleAuto={() => { void setPreferences({ auto: !preferences.auto }); }}
+      onOpenFullscreen={() => { setPanel(null); openFullscreen(); }}
+      onSave={kind => { void doSave(kind); }}
+      onOpenRange={() => { setPanel(null); setRangeOpen(true); }}
+      onOpenDanmaku={() => { setPanel(null); setDanmakuSettings(true); }}
+      onOpenLayout={() => { setPanel(null); setLayoutSettings(true); }}
+      onOpenQueue={() => setPanel('queue')}
+      onReshuffle={() => { setPanel(null); reshuffle(); }}
+      onRetry={() => { setPanel(null); retry(); }}
+    />
+    <ActionSheet visible={panel === 'queue' || panel === 'share'} title={panel === 'queue' ? '播放队列' : '分享作品'} onClose={() => setPanel(null)}>
+      {panel === 'queue' ? (
+        <>
+          <View style={styles.panelHeading}>
+            <Text style={ui.title}>播放队列 · {session?.ids.length ?? 0}</Text>
+            <Button title="返回" onPress={() => setPanel('options')} />
+          </View>
+          <FlatList
+            data={session?.ids ?? []}
+            initialNumToRender={12}
+            keyExtractor={item => item}
+            style={{ maxHeight: height * 0.5 }}
+            renderItem={({ item, index }) => <QueueRow id={item} index={index} active={index === session?.index} onPress={() => { setPanel(null); moveTo(index); }} />}
+          />
+        </>
+      ) : (
+        <ShareActions key={id} id={id} title={current.work?.title || current.data?.title || '抖音作品'} gallery={gallery} onShared={() => setPanel(null)} />
+      )}
     </ActionSheet>
     {groupId && <FolderSheet workId={groupId} onClose={() => setGroupId(null)} />}
   </View>;
 }
+
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#151723', overflow: 'hidden' }, feed: { backgroundColor: '#000' }, media: { position: 'absolute', left: 0, right: 0, top: 0 },
   empty: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 20, padding: 30 },
@@ -408,10 +512,15 @@ const styles = StyleSheet.create({
   channelUnderline: { position: 'absolute', bottom: 5, alignSelf: 'center', width: 18, height: 2, borderRadius: 2, backgroundColor: '#ffffffbf' },
   danmakuToggle: { width: 30, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#ffffff14' }, danmakuToggleText: { color: '#ffffff8c', fontSize: 12, fontWeight: '600' }, danmakuToggleOn: { color: '#ffffff' }, danmakuToggleActive: { backgroundColor: '#ffffff26' },
   rangeToggle: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 13, backgroundColor: '#ffffff14' }, rangeToggleOn: { backgroundColor: '#ffffff26' }, rangeToggleText: { color: '#ffffffb3', fontSize: 11.5, fontWeight: '600' }, rangeToggleTextOn: { color: '#ffffff' },
-  caption: { position: 'absolute', left: 12, right: 78, zIndex: 2 },
+  caption: { position: 'absolute', left: 12, right: 78, zIndex: 4 },
+  captionScroll: { borderRadius: 10, backgroundColor: '#00000048', paddingHorizontal: 8, paddingVertical: 6 },
+  captionScrollContent: { paddingBottom: 4 },
+  captionToggleBtn: { alignSelf: 'flex-start', paddingVertical: 2, paddingRight: 8 },
   author: { color: '#fff', fontSize: 17, lineHeight: 23, fontWeight: '600', marginBottom: 8, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   description: { color: '#ffffffe6', fontSize: 15.5, lineHeight: 22, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 }, captionToggle: { color: '#ffffffcc', fontSize: 13, fontWeight: '600', marginTop: 3, textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 }, note: { color: '#ddd', fontSize: 10, marginTop: 5 },
-  toolbar: { position: 'absolute', right: 7, alignItems: 'center', zIndex: 2 }, avatar: { width: 46, height: 46, borderRadius: 23, borderWidth: 1.5, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', backgroundColor: '#52626a', marginBottom: 6 },
+  toolbar: { position: 'absolute', right: 7, alignItems: 'center', zIndex: 5, overflow: 'visible' },
+  leftComment: { position: 'absolute', left: 7, alignItems: 'center', zIndex: 5, overflow: 'visible' },
+  avatar: { width: 46, height: 46, borderRadius: 23, borderWidth: 1.5, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', backgroundColor: '#52626a', marginBottom: 6 },
   tool: { alignItems: 'center' }, toolLabel: { color: '#ffffffe6', fontSize: 12, lineHeight: 17, fontWeight: '400', textShadowColor: '#0005', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   pause: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, alignItems: 'center', justifyContent: 'center' },
   boostDrop: { position: 'absolute', bottom: 8, left: '22%', right: '22%', minHeight: 68, borderRadius: 18, backgroundColor: '#ffffff1a', alignItems: 'center', justifyContent: 'center', gap: 5 }, boostDropArmed: { backgroundColor: '#ffffff40', borderWidth: 1, borderColor: '#ffffff80' },

@@ -59,7 +59,7 @@ function Main({ navigation }: NativeStackScreenProps<Routes, 'Main'>) {
     <StatusBar barStyle="light-content" hidden={(clear || temporaryClear) && focused && tab === 'home'} />
     <View collapsable={false} pointerEvents="box-none" style={styles.main}>
       <View style={[StyleSheet.absoluteFill, { display: tab === 'home' ? 'flex' : 'none' }]}><FeedScreen key={source} source={source} visible={tab === 'home'} onSource={setSource}
-        bottomInset={clear ? 0 : footerHeight} onImport={() => void importList()} onOpen={open} onOverlay={setOverlay} onTemporaryClear={setTemporaryClear} /></View>
+        bottomInset={clear ? 0 : footerHeight} onLocalSync={() => navigation.navigate('More')} onImport={() => void importList()} onOpen={open} onOverlay={setOverlay} onTemporaryClear={setTemporaryClear} /></View>
       <SafeAreaView pointerEvents={tab === 'me' ? 'auto' : 'none'} edges={['top','left','right']} style={[StyleSheet.absoluteFill, { bottom: footerHeight, opacity: tab === 'me' ? 1 : 0, zIndex: tab === 'me' ? 1 : -1 }]}><MeScreen visible={tab === 'me' && focused} onOpen={open} onImport={() => void importList()} onSearch={search} onMore={() => navigation.navigate('More')} /></SafeAreaView>
     </View>
     {footerVisible && <View style={[styles.footer, { position: 'absolute', bottom: 0, left: 0, right: 0, height: footerHeight, paddingBottom: Math.max(8, insets.bottom), paddingLeft: insets.left, paddingRight: insets.right }]}>
@@ -75,7 +75,7 @@ function WorkDetail({ navigation, route }: NativeStackScreenProps<Routes, 'Work'
   return <View style={ui.screen}>
     <StatusBar barStyle="light-content" hidden={preferences.clear} />
     <FeedScreen sessionKey={`detail:${route.key}`} initial={route.params.session} scope={route.params.scope} title={route.params.title}
-      onOpen={open} onBack={() => navigation.goBack()} onImport={() => { void pick(); }} />
+      onOpen={open} onBack={() => navigation.goBack()} onLocalSync={() => navigation.navigate('More')} onImport={() => { void pick(); }} />
   </View>;
 }
 function History({ navigation }: NativeStackScreenProps<Routes, 'History'>) {

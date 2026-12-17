@@ -58,6 +58,17 @@ export function SettingsScreen({ onBack }: { onBack: () => void }) {
       <Row title={douyinLoggedIn ? '重新登录' : '登录抖音'} detail={douyinChecking ? '检测中…' : (douyinLoggedIn ? '更换账号或刷新登录状态' : '打开抖音扫码登录')} disabled={douyinChecking} onPress={openDouyinLogin} />
       {douyinLoggedIn && <Row title="退出登录" detail="清除本机抖音登录状态" danger disabled={douyinChecking} onPress={() => { void logoutDouyin(); }} />}
     </Section>
+    <Section title="喜欢与收藏 · 排序和轮播范围">
+      {(['action', 'published'] as const).map(order => {
+        const selected = preferences.listOrder === order;
+        return <Row key={order} title={order === 'action' ? '按点赞 / 收藏顺序' : '按作品发布时间'}
+          detail={order === 'action' ? '最近操作排在前面，可按序号或操作月份轮播' : '最新发布排在前面，按发布年月轮播'}
+          onPress={() => { if (!selected) void setPreferences({ listOrder: order }); }}>
+          <Ionicons name={selected ? 'checkmark-circle' : 'ellipse-outline'} size={21} color={selected ? '#fc2f56' : '#8a8f9a'} />
+        </Row>;
+      })}
+      <Text style={[ui.muted, { padding: 14 }]}>首页和「我」同步生效，两种模式分别记住轮播范围。长按播放画面可查看本机操作时间或抖音日期估算。</Text>
+    </Section>
     <Section title="播放与评论">
       <Row
         title="自动预加载评论区"

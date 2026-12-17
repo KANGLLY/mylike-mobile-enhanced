@@ -2,11 +2,8 @@ import { parseVideoItems, parseVideoList, CommentReadError, type VideoItem, type
 import type { LibraryImport, LibraryWork } from '../library-format.ts';
 import { appendSyncLog, clearSyncLog } from './sync-log.ts';
 
-// The likes / favourites lists are Argus-protected private endpoints: their
-// requests must be signed by Douyin's own page SDK. We load the logged-in
-// Douyin page, capture its signed request template, then prefer in-page direct
-// cursor pagination (zero DOM growth, instant cursor resume) and fall back to
-// DOM-slimming scroll capture whenever direct requests are rejected.
+// Fresh scans follow the profile's own page order. Only a saved checkpoint
+// needs a cursor jump. Never advance it across a missing page.
 export type SyncStopReason =
   | 'batch_saved'
   | 'renderer_gone'
@@ -15,6 +12,7 @@ export type SyncStopReason =
   | 'idle_timeout'
   | 'total_timeout'
   | 'scroll_limit'
+  | 'page_gap'
   | 'segment_rotate'
   | 'rate_limit'
   | 'captcha'
@@ -105,6 +103,8 @@ export type SyncDiagnostic = {
 
 export type SyncCheckpoint = {
   kind: 'likes' | 'favorites';
+  orderRun?: number;
+  head?: { id: string; observedAt: number };
   resumeCursor: string | null;
   receivedCount: number;
   diagnostic: SyncDiagnostic;
@@ -118,9 +118,26 @@ export type SyncExtras = {
   previousCheckpoint?: { likes?: SyncCheckpoint | null; favorites?: SyncCheckpoint | null };
 };
 
+// Blank cursors are possible on pages without pagination metadata. Compare
+// known cursors as strings to preserve long decimal IDs exactly.
+export function pageContinuity(expected: string | null, received: string, consumed: ReadonlySet<string>) {
+  if (received && consumed.has(received)) return 'duplicate';
+  if (expected && received && received !== expected) return 'gap';
+  return 'next';
+}
+
 const FLUSH_EVERY_PAGES = 10;
 
-function toLibraryWork(item: VideoItem, index: number): LibraryWork {
+// A page cursor is only a possible time boundary, never a per-item timestamp.
+// Ignore opaque, increasing or implausible cursors. Likes use milliseconds and
+// collections can use microseconds. All displayed ranges are labelled estimates.
+function cursorTime(raw: string | null | undefined, now: number) {
+  if (!raw || !/^(?:\d{13}|\d{16})$/.test(raw)) return null;
+  const ms = Number(raw.slice(0, 13));
+  return ms >= Date.UTC(2016, 0, 1) && ms <= now ? ms : null;
+}
+type CapturedWork = VideoItem & Pick<LibraryWork, 'actionWindow'>;
+function toLibraryWork(item: CapturedWork, index: number): LibraryWork {
   return {
     id: item.id,
     title: item.title,
@@ -129,18 +146,21 @@ function toLibraryWork(item: VideoItem, index: number): LibraryWork {
     kind: item.kind,
     coverUrl: item.coverUrl,
     sourceOrder: index,
+    ...(item.actionWindow ? { actionWindow: item.actionWindow } : {}),
   };
 }
 
 function makeLibraryImport(
   kind: 'likes' | 'favorites',
-  items: readonly VideoItem[],
+  items: readonly CapturedWork[],
   exportedAt: number,
-  orderBase = 0,
+  orderRun: number,
+  orderBase: number,
 ): LibraryImport {
   return {
     version: 3,
     exportedAt,
+    orderRun,
     source: kind,
     sourceLabel: kind === 'likes' ? '抖音点赞' : '抖音收藏',
     works: items.map((item, idx) => toLibraryWork(item, orderBase + idx)),
@@ -183,6 +203,8 @@ export function formatSyncReason(reason: SyncStopReason, diagnostic?: Partial<Sy
       return '等待下一页超时（页面卡顿或响应过慢），可从断点继续';
     case 'total_timeout':
       return '达到单次同步最大时长上限，可从断点继续';
+    case 'page_gap':
+      return '网页返回的列表不连续，已停在缺页前。请重新更新顶部或从断点继续';
     case 'scroll_limit':
       return '达到单次最大翻页次数上限，可从断点继续';
     case 'segment_rotate':
@@ -244,21 +266,30 @@ async function collectFromCapture(
   const liveSeen = new Set<string>();
   const samples: { at: number; count: number }[] = [];
   const previousCount = mode === 'resume' ? previousCheckpoint?.receivedCount ?? 0 : 0;
-  let pendingBatch: VideoItem[] = [];
+  // A pre-upgrade cursor has no run ID. Its tail belongs after legacy rows
+  // (run 0), never ahead of them. A top refresh has its own, newer prefix.
+  // Keep this clock monotonic even when resuming an older run after a top
+  // refresh. Two consecutive scans can otherwise receive the same run ID.
+  const scanRevision = Math.max(startedAt, (previousCheckpoint?.updatedAt ?? 0) + 1);
+  const orderRun = mode === 'resume' && resumeCursor
+    ? previousCheckpoint?.orderRun ?? -1
+    : scanRevision;
+  let pendingBatch: CapturedWork[] = [];
+  let head = previousCheckpoint?.head;
   let importChain = Promise.resolve();
 
   const enqueueFlush = (nextCursor?: string | null, emitCheckpoint = true) => {
     if (!pendingBatch.length) return;
     const batch = pendingBatch;
     pendingBatch = [];
-    const orderBase = flushedCount;
+    const orderBase = previousCount + flushedCount;
     flushedCount += batch.length;
     // Freeze the cursor and counts now. More pages can arrive before SQLite commits.
     const count = flushedCount;
     const at = Date.now();
     const elapsedMs = Math.max(1, at - startedAt);
     const snapshot: SyncCheckpoint | null = emitCheckpoint && onBatchSaved && nextCursor && mode !== 'top' ? {
-      kind, resumeCursor: nextCursor, receivedCount: previousCount + count, updatedAt: at,
+      kind, orderRun, head, resumeCursor: nextCursor, receivedCount: previousCount + count, updatedAt: Math.max(at, scanRevision),
       diagnostic: {
         kind, reason: 'batch_saved', pages, items: count, hasMore: true, nextCursor,
         engine: usedDirect && usedScroll ? 'mixed' : usedDirect ? 'direct' : 'scroll',
@@ -267,7 +298,7 @@ async function collectFromCapture(
       },
     } : null;
     importChain = importChain.then(async () => {
-      await importCollection(makeLibraryImport(kind, batch, exportedAt, orderBase));
+      await importCollection(makeLibraryImport(kind, batch, exportedAt, orderRun, orderBase));
       if (snapshot) await onBatchSaved?.(snapshot);
     });
   };
@@ -307,10 +338,20 @@ async function collectFromCapture(
         if (classified.statusCode) lastStatusCode = classified.statusCode;
       }
     }
-    for (const item of items) {
+    const first = pages === 1 && mode !== 'resume' && (!page.cursor || page.cursor === '0');
+    const upper = first ? startedAt : cursorTime(page.cursor, startedAt);
+    const lower = cursorTime(nextCursor, startedAt);
+    const prior = first ? previousCheckpoint?.head : undefined;
+    const priorIndex = prior ? items.findIndex(item => item.id === prior.id) : -1;
+    if (first && items[0]) head = { id: items[0].id, observedAt: startedAt };
+    for (const [index, item] of items.entries()) {
       if (liveSeen.has(item.id)) continue;
       liveSeen.add(item.id);
-      pendingBatch.push(item);
+      // A newly inserted prefix is also bounded by the previous observation.
+      const since = prior && index < priorIndex ? Math.max(lower ?? 0, prior.observedAt) : lower;
+      if (upper && since && since < upper && (!item.publishedAt || item.publishedAt <= upper)) {
+        pendingBatch.push({ ...item, actionWindow: [Math.max(since, item.publishedAt ?? 0), upper] });
+      } else pendingBatch.push(item);
     }
     if (pages % FLUSH_EVERY_PAGES === 0) enqueueFlush(nextCursor);
     const now = Date.now();
@@ -398,10 +439,11 @@ async function collectFromCapture(
       };
       const rotateCheckpoint: SyncCheckpoint = {
         kind,
+        orderRun, head,
         resumeCursor: segNextCursor,
         receivedCount: previousCount + flushedCount,
         diagnostic: rotateDiag,
-        updatedAt: at,
+        updatedAt: Math.max(at, scanRevision),
       };
       await onBatchSaved?.(rotateCheckpoint);
       await onCheckpoint?.(rotateCheckpoint);
@@ -490,11 +532,12 @@ async function collectFromCapture(
       : finalCursor;
 
   const checkpoint: SyncCheckpoint = {
-    kind,
+    kind, head,
+    orderRun: mode === 'top' && previousCheckpoint?.resumeCursor ? previousCheckpoint.orderRun : orderRun,
     resumeCursor: nextResumeCursor,
     receivedCount: mode === 'top' && previousCheckpoint?.resumeCursor ? previousCheckpoint.receivedCount : previousCount + liveSeen.size,
     diagnostic,
-    updatedAt: Date.now(),
+    updatedAt: Math.max(Date.now(), scanRevision),
   };
   await onCheckpoint?.(checkpoint);
   appendSyncLog(`checkpoint kind=${kind} ${formatSyncDiagnostic(diagnostic)}`);

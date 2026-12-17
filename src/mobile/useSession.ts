@@ -17,7 +17,7 @@ export function useSession(key: string, scope: Scope, initial?: Session, title =
   const savedAt = useRef(0);
   const keyRef = useRef(key); keyRef.current = key;
   const scopeRef = useRef(scope); scopeRef.current = scope;
-  const scopeSignature = useMemo(() => JSON.stringify({ source: scope.source, periods: scope.periods ?? null }), [scope.source, scope.periods]);
+  const scopeSignature = useMemo(() => JSON.stringify({ source: scope.source, order: scope.order, positions: scope.positions, periods: scope.periods ?? null }), [scope.source, scope.order, scope.positions, scope.periods]);
   const lastScope = useRef<{ key: string; signature: string } | null>(null);
   const initialRef = useRef(initial); initialRef.current = initial;
   const titleRef = useRef(title); titleRef.current = title;
@@ -51,17 +51,13 @@ export function useSession(key: string, scope: Scope, initial?: Session, title =
       : scopeChangedSameChannel
         ? queueIds(scopeRef.current).then((pool) => {
             const active = current.current;
-            const mode = key.startsWith('home:all') ? 'shuffle' : active?.mode ?? 'ordered';
-            const keepId = active?.ids[active.index];
+            const mode = key.startsWith('home:all') ? 'shuffle' : 'ordered';
+            const keepId = mode === 'shuffle' ? active?.ids[active.index] : undefined;
             const orderedIds = mode === 'shuffle' ? shuffled(pool, keepId) : [...new Set(pool)];
-            const idx = keepId ? orderedIds.indexOf(keepId) : -1;
-            if (mode !== 'shuffle' && idx >= 0) {
-              return { ids: orderedIds, index: idx, mode, point: active?.point ?? null } satisfies Session;
-            }
             return { ids: orderedIds, index: 0, mode, point: null } satisfies Session;
           })
         : Promise.all([queueIds(scopeRef.current), readBookmark(key)])
-            .then(([pool, saved]) => restoreSession(saved, pool, scopeRef.current.source === 'all' && key.startsWith('home:') ? 'shuffle' : 'ordered'));
+            .then(([pool, saved]) => restoreSession(saved, pool, scopeRef.current.source === 'all' && key.startsWith('home:') ? 'shuffle' : 'ordered', scopeRef.current.source !== 'all'));
     void task.then(value => { if (mounted && request === generation.current) select(value); })
       .catch(() => { if (mounted) setError('无法建立播放队列。'); })
       .finally(() => { if (mounted) setLoading(false); });
@@ -99,7 +95,7 @@ export function useSession(key: string, scope: Scope, initial?: Session, title =
     try {
       const ids = await queueIds(scopeRef.current);
       if (request !== generation.current) return;
-      const active = current.current; const mode = keyRef.current.startsWith('home:all') ? 'shuffle' : active?.mode ?? 'ordered';
+      const active = current.current; const mode = keyRef.current.startsWith('home:all') ? 'shuffle' : persistent ? 'ordered' : active?.mode ?? 'ordered';
       select({ ids: mode === 'shuffle' ? shuffled(ids, active?.ids[active.index]) : ids, index: 0, mode, point: null });
     } catch { if (request === generation.current) setError('无法刷新播放队列。'); }
     finally { if (request === generation.current) setLoading(false); }

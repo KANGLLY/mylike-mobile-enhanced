@@ -8,14 +8,14 @@ const id = '7637322941528689935'; const second = '7696196366620022011';
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`CREATE TABLE library_works(id TEXT PRIMARY KEY,title TEXT,author TEXT,published_at INTEGER,kind TEXT,cover_url TEXT,source_order INTEGER);
-    CREATE TABLE library_memberships(source TEXT,work_id TEXT,PRIMARY KEY(source,work_id));
+    CREATE TABLE library_memberships(source TEXT,work_id TEXT,order_run INTEGER DEFAULT 0,position INTEGER,PRIMARY KEY(source,work_id));
     CREATE TABLE library_folders(id TEXT PRIMARY KEY,title TEXT,exported_at INTEGER);
     CREATE TABLE library_folder_works(folder_id TEXT,work_id TEXT,PRIMARY KEY(folder_id,work_id));
     CREATE TABLE review_bookmark(singleton INTEGER PRIMARY KEY,queue TEXT,work_id TEXT,point_kind TEXT,point_value REAL);${mobileSchema}`);
   sqlite.prepare('INSERT INTO library_works VALUES(?,?,?,?,?,?,?)').run(id, '视频', '同名作者', 1, 'video', null, null);
   sqlite.prepare('INSERT INTO library_works VALUES(?,?,?,?,?,?,?)').run(second, '图集', '同名作者', 2, 'gallery', null, null);
-  sqlite.prepare('INSERT INTO library_memberships VALUES(?,?)').run('favorites', id);
-  sqlite.prepare('INSERT INTO library_memberships VALUES(?,?)').run('likes', id);
+  sqlite.prepare('INSERT INTO library_memberships(source,work_id) VALUES(?,?)').run('favorites', id);
+  sqlite.prepare('INSERT INTO library_memberships(source,work_id) VALUES(?,?)').run('likes', id);
   sqlite.exec("INSERT INTO library_folders VALUES('imported','原名',1);INSERT INTO library_folder_works VALUES('imported','7637322941528689935');");
   const db: QueryDb = {
     runAsync: async (sql, values = []) => sqlite.prepare(sql).run(...values),

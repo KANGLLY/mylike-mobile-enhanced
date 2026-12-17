@@ -1,9 +1,9 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { ActionSheet } from './ActionSheet';
 import { useMobile } from './context';
-import type { HomePlaybackRanges, Source } from './model';
+import { channelOrder, channelRanges, type HomePlaybackRanges, type Source } from './model';
 import {
   allAvailableTokens,
   compactRangeSelection,
@@ -30,6 +30,19 @@ export function RangePickerSheet({
   const { store, preferences, setPreferences } = useMobile();
   const { height: windowHeight } = useWindowDimensions();
   const [channel, setChannel] = useState<Source>(initialSource);
+  const order = channelOrder(channel, preferences);
+  const action = order === 'action';
+  const name = channel === 'likes' ? '点赞' : '收藏';
+  const ranges = channelRanges(channel, preferences);
+  const [byNumber, setByNumber] = useState(false);
+  const [from, setFrom] = useState('1');
+  const [to, setTo] = useState('');
+  const [count, setCount] = useState<number | null>(null);
+  const numbered = action && byNumber;
+  const start = Number(from);
+  const end = to ? Number(to) : undefined;
+  const valid = start >= 1 && (end == null || end >= start);
+  const included = count == null ? null : Math.max(0, Math.min(count, end ?? count) - start + 1);
   const [dates, setDates] = useState<AvailableDates | null>(null);
   const [loadingDates, setLoadingDates] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -43,10 +56,16 @@ export function RangePickerSheet({
   useEffect(() => {
     if (!visible) return;
     let alive = true;
+    const savedPositions = preferences.positionRanges[channel];
+    setByNumber(action && (!!savedPositions || !ranges[channel]));
+    setFrom(String(savedPositions?.start ?? 1));
+    setTo(String(savedPositions?.end ?? ''));
+    setCount(null);
+    if (action) void store.counts().then(totals => { if (alive) setCount(totals[channel]); }).catch(() => {});
     setLoadingDates(true);
     setDates(null);
     setMatchCount(null);
-    void store.dates({ source: channel }).then((res) => {
+    void store.dates({ source: channel, order }).then((res) => {
       if (!alive) return;
       const normalized: AvailableDates = {
         years: [...res.years]
@@ -55,7 +74,7 @@ export function RangePickerSheet({
         unknown: res.unknown,
       };
       setDates(normalized);
-      const saved = preferences.homeRanges[channel];
+      const saved = ranges[channel];
       const expandedSet = expandRangeSelection(normalized, saved);
       setSelected(expandedSet);
       const initialExpand: Record<number, boolean> = {};
@@ -74,7 +93,7 @@ export function RangePickerSheet({
       if (alive) setLoadingDates(false);
     });
     return () => { alive = false; };
-  }, [visible, channel, store, preferences.homeRanges]);
+  }, [visible, channel, store, order, action, ranges, preferences.positionRanges]);
 
   const allTokens = useMemo(() => (dates ? allAvailableTokens(dates) : []), [dates]);
   const compacted = useMemo(
@@ -83,17 +102,17 @@ export function RangePickerSheet({
   );
 
   useEffect(() => {
-    if (!visible || !dates) return;
+    if (!visible || !dates || numbered) return;
     if (selected.size === 0) {
       setMatchCount(0);
       return;
     }
     let alive = true;
-    void store.queueIds(compacted ? { source: channel, periods: compacted } : { source: channel })
+    void store.queueIds({ source: channel, order, periods: compacted })
       .then((ids) => { if (alive) setMatchCount(ids.length); })
       .catch(() => { if (alive) setMatchCount(null); });
     return () => { alive = false; };
-  }, [visible, dates, channel, selected, compacted, store]);
+  }, [visible, dates, channel, selected, compacted, store, order, numbered]);
 
   const toggleYear = (year: number, months: number[]) => {
     const yearTokens = months.map((m) => monthToken(year, m));
@@ -118,29 +137,42 @@ export function RangePickerSheet({
   };
 
   const applySelection = async () => {
+    const positionRanges = { ...preferences.positionRanges };
+    const nextRanges: HomePlaybackRanges = { ...ranges };
+    if (numbered) {
+      if (!valid || included === 0) return;
+      if (start === 1 && end == null) delete positionRanges[channel];
+      else positionRanges[channel] = { start, end };
+      delete nextRanges[channel];
+      await setPreferences({ positionRanges, actionRanges: nextRanges });
+      onClose();
+      return;
+    }
     if (!dates || selected.size === 0) return;
-    const nextRanges: HomePlaybackRanges = { ...preferences.homeRanges };
     if (!compacted || compacted.length === 0) {
       delete nextRanges[channel];
     } else {
       nextRanges[channel] = compacted;
     }
-    await setPreferences({ homeRanges: nextRanges });
+    if (action) {
+      delete positionRanges[channel];
+      await setPreferences({ positionRanges, actionRanges: nextRanges });
+    } else await setPreferences({ homeRanges: nextRanges });
     onClose();
   };
 
-  const listMaxHeight = Math.max(220, Math.round(windowHeight * 0.44));
+  const listMaxHeight = Math.max(100, Math.round(windowHeight * 0.85) - (action ? 415 : 340));
 
   return (
-    <ActionSheet visible={visible} title="轮播日期范围" onClose={onClose}>
+    <ActionSheet visible={visible} title="轮播范围" onClose={onClose}>
       <Text style={ui.muted}>
-        分别为「推荐 / 喜欢 / 收藏」勾选要参与轮播的年份和月份；取消勾选早期月份即可跳过不想再看的内容。
+         {action ? (numbered ? `按${name}顺序，第 1 条是最近${name}的作品。` : `按${name}月份筛选。含估算月份，跨月或缺少时间归入未知。`) : '按作品发布时间筛选年份和月份。'}
       </Text>
 
       <View style={styles.channelRow}>
         {CHANNELS.map((item) => {
           const active = item === channel;
-          const hasCustom = Boolean(preferences.homeRanges[item]?.length);
+          const hasCustom = Boolean(channelRanges(item, preferences)[item]?.length || (channelOrder(item, preferences) === 'action' && preferences.positionRanges[item]));
           return (
             <Pressable
               key={item}
@@ -158,6 +190,30 @@ export function RangePickerSheet({
         })}
       </View>
 
+      {action && <View style={styles.shortcuts}>
+        {[true, false].map(n => <Pressable key={String(n)} accessibilityRole="tab" accessibilityState={{ selected: n === numbered }}
+          onPress={() => setByNumber(n)} style={[styles.chip, n === numbered && styles.chipActive]}>
+          <Text style={[styles.chipText, n === numbered && styles.chipTextActive]}>{n ? '按序号' : `按${name}月份`}</Text>
+        </Pressable>)}
+      </View>}
+      {numbered ? <>
+        <View style={styles.inputs}>
+          <Text style={ui.text}>第</Text>
+          <TextInput accessibilityLabel="起始序号" keyboardType="number-pad" maxLength={7} style={styles.input}
+            value={from} onChangeText={v => setFrom(v.replace(/\D/g, ''))} />
+          <Text style={ui.text}>至</Text>
+          <TextInput accessibilityLabel="结束序号" keyboardType="number-pad" maxLength={7} style={styles.input}
+            placeholder="最后" placeholderTextColor="#9295a3" value={to} onChangeText={v => setTo(v.replace(/\D/g, ''))} />
+          <Text style={ui.text}>条</Text>
+        </View>
+        <View style={styles.shortcuts}>
+          {[0, 50, 100, 500].map(n => <Pressable key={n} accessibilityRole="button" style={styles.chip}
+            onPress={() => { setFrom('1'); setTo(n ? String(n) : ''); }}>
+            <Text style={styles.chipText}>{n ? `最近 ${n} 条` : '不限'}</Text>
+          </Pressable>)}
+        </View>
+        <Text style={!valid || included === 0 ? styles.warn : ui.muted}>{!valid ? '请输入有效的起止序号' : count == null ? '正在读取…' : `共 ${count} 条，当前范围包含 ${included} 条`}</Text>
+      </> : <>
       {dates && allTokens.length > 0 && (
         <View style={styles.shortcuts}>
           <Pressable
@@ -272,7 +328,7 @@ export function RangePickerSheet({
                   size={22}
                   color={selected.has('unknown') ? '#fc2f56' : '#8b909d'}
                 />
-                <Text style={styles.yearTitle}>发布日期未知的作品</Text>
+                <Text style={styles.yearTitle}>{action ? `${name}月份未知` : '发布日期未知的作品'}</Text>
               </Pressable>
             )}
           </View>
@@ -288,12 +344,13 @@ export function RangePickerSheet({
         </Text>
       ) : null}
 
+      </>}
       <View style={styles.footerBtns}>
         <View style={{ flex: 1 }}>
           <Button
             title="应用到当前频道"
             selected
-            disabled={!dates || allTokens.length === 0 || selected.size === 0}
+            disabled={numbered ? !valid || included === 0 : !dates || allTokens.length === 0 || selected.size === 0}
             onPress={() => { void applySelection(); }}
           />
         </View>
@@ -304,6 +361,8 @@ export function RangePickerSheet({
 }
 
 const styles = StyleSheet.create({
+  inputs: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  input: { flex: 1, minHeight: 42, color: '#fff', backgroundColor: '#1b1d26', borderRadius: 10, textAlign: 'center', fontSize: 16 },
   channelRow: { flexDirection: 'row', gap: 8 },
   channelTab: {
     flex: 1,

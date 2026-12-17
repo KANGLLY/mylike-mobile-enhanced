@@ -17,6 +17,7 @@ import {
   type BridgeOperation, type BridgeResult,
 } from '../douyin-bridge';
 import { clearWebViewCookies, setCaptureImagesBlocked } from './home-icon';
+import { pageContinuity } from './sync-library';
 import type { CaptureBatchResult, CaptureOptions, CapturePage as SyncCapturePage, SyncEngine, SyncStopReason } from './sync-library';
 import { appendSyncLog, sanitizeBodyPreview } from './sync-log';
 import { compactListScript, listLayoutScript, scrollLoopScript } from './sync-webview';
@@ -29,10 +30,8 @@ const LOGIN_URL = 'https://www.douyin.com/user/self?showTab=like';
 // Force a desktop-like navigator so the PC page's fingerprint stays consistent.
 const FINGERPRINT = `(function(){try{Object.defineProperty(navigator,'platform',{get:function(){return 'Win32';}});Object.defineProperty(navigator,'hardwareConcurrency',{get:function(){return 8;}});}catch(e){}})();true;`;
 
-// The logged-in page itself loads the likes / favourites tabs; we hook its own
-// fetch/XHR to capture signed responses and the live request template. For long
-// scans we replay subsequent cursors through the page's live SDK (zero DOM
-// bloat) and fall back to DOM-slimming scroll if direct requests are rejected.
+// Let the logged-in profile drive fresh scans. Racing a second paginator
+// against the page can lose the real second response when both use its cursor.
 const LIKES_URL = 'https://www.douyin.com/user/self?showTab=like';
 const FAVORITES_URL = 'https://www.douyin.com/user/self?showTab=favorite_collection';
 const CAPTURE_HOOK = `(function(){try{
@@ -192,6 +191,7 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
     pageCount: number;
     bufferedPages: CapturePage[];
     seen: Set<string>;
+    consumedCursors: Set<string>;
     done: boolean;
     onPage?: CaptureOptions['onPage'];
     maxScrolls: number;
@@ -565,6 +565,14 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
       }
       return;
     }
+    const continuity = pageContinuity(state.pageCount ? state.lastCursor : null, reqCursor, state.consumedCursors);
+    if (continuity === 'duplicate') return;
+    if (continuity === 'gap') {
+      appendSyncLog(`page_gap[${state.kind}] after=${state.pageCount} expected=${state.lastCursor} received=${reqCursor}`);
+      capFinish.current?.('page_gap');
+      return;
+    }
+    if (parsed && reqCursor) state.consumedCursors.add(reqCursor);
     if (key) state.seen.add(key);
 
     const engineTag: 'direct' | 'scroll' = isDirect ? 'direct' : 'scroll';
@@ -602,18 +610,6 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    // Switch to direct cursor pagination right after Page 1 captures the live template.
-    if (!isDirect && state.mode !== 'top' && !state.directTried) {
-      const startCursor = state.mode === 'resume' && state.resumeCursor ? state.resumeCursor : parsed?.nextCursor ?? null;
-      if (startCursor) {
-        state.directTried = true;
-        state.usedDirect = true;
-        try { capWebRef.current?.injectJavaScript('window.__mylikePauseScroll&&window.__mylikePauseScroll();true;'); } catch {}
-        sendDirectPage(state, startCursor, 280, false);
-        return;
-      }
-    }
-
     if (isDirect) {
       if (parsed?.nextCursor) {
         sendDirectPage(state, parsed.nextCursor, 320, state.pendingAltTransport);
@@ -641,7 +637,7 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
       const maxScrolls = Math.max(1, options?.maxScrolls ?? 70);
       const timeoutMs = Math.max(10_000, options?.timeoutMs ?? 120_000);
       const idleTimeoutMs = Math.max(8_000, options?.idleTimeoutMs ?? (mode === 'full' || mode === 'resume' ? 25_000 : 12_000));
-      const resumeCursor = options?.resumeCursor ?? null;
+      const resumeCursor = mode === 'resume' ? options?.resumeCursor ?? null : null;
       const state: CapState = {
         kind,
         mode,
@@ -649,6 +645,7 @@ export function DouyinSessionProvider({ children }: { children: ReactNode }) {
         pageCount: 0,
         bufferedPages: [],
         seen: new Set<string>(),
+        consumedCursors: new Set<string>(),
         done: false,
         onPage: options?.onPage,
         maxScrolls,

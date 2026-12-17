@@ -19,6 +19,9 @@ export const librarySchema = `
         CREATE TABLE IF NOT EXISTS library_memberships (
           source TEXT NOT NULL,
           work_id TEXT NOT NULL REFERENCES library_works(id),
+          order_run INTEGER NOT NULL DEFAULT 0,
+          position INTEGER,
+          time_from INTEGER, time_to INTEGER,
           PRIMARY KEY(source, work_id)
         );
         CREATE TABLE IF NOT EXISTS library_folders (
@@ -39,6 +42,23 @@ export const librarySchema = `
           point_value REAL
         );
       `;
+
+// Older builds inserted each membership in encounter order, even when another
+// list later overwrote library_works.source_order. Use that per-list fallback.
+export async function migrateMembershipOrder(db: SQLiteDatabase) {
+  const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(library_memberships)');
+  if (!columns.some(c => c.name === 'order_run')) {
+    await db.execAsync('ALTER TABLE library_memberships ADD COLUMN order_run INTEGER NOT NULL DEFAULT 0');
+  }
+  for (const name of ['time_from', 'time_to']) {
+    if (!columns.some(c => c.name === name)) await db.execAsync(`ALTER TABLE library_memberships ADD COLUMN ${name} INTEGER`);
+  }
+  if (!columns.some(c => c.name === 'position')) {
+    await db.execAsync('ALTER TABLE library_memberships ADD COLUMN position INTEGER');
+  }
+}
+
+export const membershipOrder = 'membership.order_run DESC,COALESCE(membership.position,membership.rowid) ASC';
 
 export async function duplicateCount(file: LibraryImport, db: SQLiteDatabase): Promise<number> {
 
@@ -74,10 +94,23 @@ export async function mergeLibrary(file: LibraryImport, db: SQLiteDatabase): Pro
           source_order=coalesce(excluded.source_order,library_works.source_order),
           source_label=excluded.source_label, exported_at=excluded.exported_at
         WHERE excluded.exported_at >= library_works.exported_at`, values);
+      // A new scan replaces the prefix it has actually seen. Replayed pages
+      // in the same scan keep the first occurrence, including after a resume.
       await txn.runAsync(`
-        INSERT OR IGNORE INTO library_memberships (source, work_id)
-        VALUES ${rows.map(() => '(?,?)').join(',')}`,
-        rows.flatMap((work) => [file.source, work.id]));
+        INSERT INTO library_memberships (source, work_id, order_run, position, time_from, time_to)
+        VALUES ${rows.map(() => '(?,?,?,?,?,?)').join(',')}
+        ON CONFLICT(source, work_id) DO UPDATE SET
+          order_run=excluded.order_run, position=excluded.position,
+          time_from=CASE WHEN excluded.time_from IS NULL THEN library_memberships.time_from
+            WHEN excluded.time_to >= library_memberships.time_from AND excluded.time_from <= library_memberships.time_to
+            THEN max(excluded.time_from,library_memberships.time_from) ELSE excluded.time_from END,
+          time_to=CASE WHEN excluded.time_to IS NULL THEN library_memberships.time_to
+            WHEN excluded.time_to >= library_memberships.time_from AND excluded.time_from <= library_memberships.time_to
+            THEN min(excluded.time_to,library_memberships.time_to) ELSE excluded.time_to END
+        WHERE excluded.order_run > library_memberships.order_run
+           OR (excluded.order_run = library_memberships.order_run
+             AND (library_memberships.position IS NULL OR excluded.position < library_memberships.position))`,
+        rows.flatMap((work, i) => [file.source, work.id, file.orderRun ?? file.exportedAt, work.sourceOrder ?? offset + i, work.actionWindow?.[0] ?? null, work.actionWindow?.[1] ?? null]));
     }
     for (const { id, title, workIds } of file.folders) {
       await txn.runAsync(`

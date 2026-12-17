@@ -13,7 +13,7 @@ import { neighborPages, pageTranslation, videoFit, type MediaSize } from './layo
 import { createFramePrewarm, createPlaybackIntent, resumeSeekTarget, type PlaybackHandoff } from './playback';
 import { createFrameProbe, createPlaybackStartProbe } from './frame-metrics';
 
-export type MediaControl = { id: string; retry: () => void; seek: ((seconds: number) => void) | null; silence?: () => void };
+export type MediaControl = { id: string; retry: () => void; seek: ((seconds: number) => void) | null; getTime?: () => number; silence?: () => void };
 export type MediaInfo = { id: string; work: Work | null; data: MediaResult | null; error: string; photos: number; hasLive: boolean; musicUnavailable: boolean; livePhase: 'none' | 'loading' | 'ready' | 'failed'; duration: number };
 export function Poster({ work, fit = 'contain' }: { work: Pick<Work, 'title' | 'coverUrl' | 'kind'> | null; fit?: 'contain' | 'cover' }) {
   const [failed, setFailed] = useState(false);
@@ -217,19 +217,30 @@ function Video({ id, uri, current, active, prime, prepare, paused, boosted, seek
   }, [current, active, wanted, startProbe, player, sampleStart, cancelSampling]);
   useLayoutEffect(() => { player.loop = !auto; }, [player, auto]);
   useLayoutEffect(() => {
-    if (!active || !current || control.current?.id !== id) return;
+    if (!current || control.current?.id !== id) return;
     const seek = (seconds: number) => {
       const limit = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : seconds;
-      player.currentTime = Math.max(0, Math.min(limit, seconds)); position.current = player.currentTime;
-      callbacks.current.onTime(id, player.currentTime, player.duration, true);
+      const target = Math.max(0, Math.min(limit, seconds));
+      try { player.currentTime = target; } catch { /* ignore if source not ready yet */ }
+      position.current = target;
+      callbacks.current.onTime(id, target, player.duration, true);
+    };
+    const getTime = () => {
+      try {
+        const live = player.currentTime;
+        if (Number.isFinite(live) && live >= 0) return live;
+      } catch { /* ignore */ }
+      return position.current;
     };
     control.current.seek = seek;
+    control.current.getTime = getTime;
     const previousSilence = control.current.silence; const silence = () => intent.stop(); control.current.silence = silence;
     return () => {
       if (control.current?.seek === seek) control.current.seek = null;
+      if (control.current?.getTime === getTime) control.current.getTime = undefined;
       if (control.current?.silence === silence) control.current.silence = previousSilence;
     };
-  }, [id, active, current, control, player, position, intent]);
+  }, [id, current, control, player, position, intent]);
   useLayoutEffect(() => {
     if (active && status === 'readyToPlay' && player.duration > 0 && !restored.current) {
       restored.current = true; const seek = resumeSeekTarget(position.current, player.currentTime, player.duration); if (seek !== null) player.currentTime = seek;

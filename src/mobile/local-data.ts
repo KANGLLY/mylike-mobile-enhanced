@@ -1,4 +1,4 @@
-import { folderLink, folderSelect, parseSession, restoreSession, workFrom, workSelect, type Point, type Scope, type Session } from './model.ts';
+import { effectiveLike, effectiveSave, folderLink, folderSelect, parseSession, restoreSession, workFrom, workSelect, type Point, type Scope, type Session } from './model.ts';
 
 type Value = string | number | null;
 export type QueryDb = {
@@ -31,11 +31,17 @@ export async function workGroups(db: QueryDb, id: string) {
   return (await db.getAllAsync<{ id: string }>(`SELECT f.id ${workFrom} CROSS JOIN (${folderSelect}) f WHERE w.id=? AND COALESCE(m.saved,EXISTS(SELECT 1 FROM library_memberships b WHERE b.work_id=w.id AND b.source='favorites'))=1 AND ${folderLink}`, [id])).map(row => row.id);
 }
 // These operations run inside the caller's transaction, preserving all-or-nothing changes.
+export async function recordAction(db: QueryDb, id: string, source: 'likes' | 'favorites') {
+  const active = source === 'likes' ? effectiveLike : effectiveSave;
+  await db.runAsync(`INSERT OR REPLACE INTO mobile_action_order(source,work_id,acted_at)
+    SELECT ?,w.id,? ${workFrom} WHERE w.id=? AND ${active}=0`, [source, Date.now(), id]);
+}
 export async function setSaved(db: QueryDb, id: string, saved: boolean): Promise<SaveUndo | null> {
   await exists(db, id);
   const before = await db.getFirstAsync<{ saved: number | null }>('SELECT saved FROM mobile_marks WHERE work_id=?', [id]);
   const effective = await db.getFirstAsync<{ saved: number }>(`${workSelect} WHERE w.id=?`, [id]);
   const undo = !saved ? { id, token: '', saved: before?.saved ?? null, reset: Boolean(await db.getFirstAsync('SELECT 1 FROM mobile_group_resets WHERE work_id=?', [id])), members: (await db.getAllAsync<{ folder_id: string }>('SELECT folder_id FROM mobile_folder_memberships WHERE work_id=?', [id])).map(row => row.folder_id) } : null;
+  if (saved && !effective?.saved) await recordAction(db, id, 'favorites');
   if (!saved || !effective?.saved) {
     await db.runAsync('INSERT OR IGNORE INTO mobile_group_resets VALUES(?)', [id]);
     await db.runAsync('DELETE FROM mobile_folder_memberships WHERE work_id=?', [id]);
@@ -56,6 +62,7 @@ export async function undoSaved(db: QueryDb, undo: SaveUndo) {
 export async function assignGroups(db: QueryDb, id: string, groups: string[]) {
   await exists(db, id); const unique = [...new Set(groups)];
   for (const group of unique) if (!await db.getFirstAsync(`SELECT 1 FROM (${folderSelect}) WHERE id=?`, [group])) throw new Error('收藏夹已变更，请重新选择。');
+  await recordAction(db, id, 'favorites');
   await db.runAsync('INSERT INTO mobile_marks(work_id,saved) VALUES(?,1) ON CONFLICT(work_id) DO UPDATE SET saved=1', [id]);
   await db.runAsync('INSERT OR IGNORE INTO mobile_group_resets VALUES(?)', [id]);
   await db.runAsync('DELETE FROM mobile_folder_memberships WHERE work_id=?', [id]);
@@ -63,6 +70,8 @@ export async function assignGroups(db: QueryDb, id: string, groups: string[]) {
   await stamp(db, id);
 }
 export async function resetLocal(db: QueryDb, kind: 'likes' | 'favorites' | 'groups' | 'all') {
+  if (kind === 'all') await db.runAsync('DELETE FROM mobile_action_order');
+  else if (kind !== 'groups') await db.runAsync('DELETE FROM mobile_action_order WHERE source=?', [kind]);
   if (kind === 'likes' || kind === 'all') await db.runAsync('UPDATE mobile_marks SET liked=NULL');
   if (kind === 'favorites' || kind === 'all') await db.runAsync('UPDATE mobile_marks SET saved=NULL');
   if (kind === 'groups' || kind === 'all') {
@@ -101,6 +110,7 @@ export async function removeHistory(db: QueryDb, id?: string) {
   if (matches) await db.runAsync("DELETE FROM mobile_state WHERE key IN ('continue:queue','continue:point','continue:owner')");
 }
 export async function clearLibraryData(db: QueryDb) {
+  await db.runAsync('DELETE FROM mobile_action_order');
   for (const table of ['mobile_history','mobile_folder_memberships','mobile_group_resets','mobile_folders','mobile_marks','library_folder_works','library_folders','library_memberships','review_bookmark','library_works','mobile_searches']) await db.runAsync(`DELETE FROM ${table}`);
   await db.runAsync("DELETE FROM mobile_state WHERE key NOT IN ('preferences','nickname')");
 }

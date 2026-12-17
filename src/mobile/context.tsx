@@ -1,15 +1,16 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { decodeLibrary, MAX_LIBRARY_BYTES } from '../library-format';
-import { defaultPreferences, parsePreferences, type Preferences, type Work } from './model';
+import { defaultPreferences, defaultProfileMeta, parsePreferences, parseProfileMeta, type Preferences, type ProfileMeta, type Work } from './model';
 import { createMobileStore, type MobileStore } from './store';
 import { validName } from './local-data';
 import * as accountsStore from './accounts';
 import type { LocalAccount } from './accounts-data';
 
 type MobileContext = { revision: number; changed: () => void; importing: boolean; pick: () => Promise<boolean>; preferences: Preferences; setPreferences: (patch: Partial<Preferences>) => Promise<boolean>; ready: boolean;
+  profile: ProfileMeta; updateProfile: (patch: Partial<ProfileMeta>) => Promise<boolean>; pickProfileImage: (slot: 'avatar' | 'background') => Promise<boolean>; clearProfileImage: (slot: 'avatar' | 'background') => Promise<boolean>;
   store: MobileStore; accountId: string; accounts: LocalAccount[]; switchAccount: (id: string) => Promise<void>; addAccount: (label: string) => Promise<void>; initialTab: 'home' | 'me';
   epoch: number; nickname: string; rename: (value: string) => Promise<void>; reset: (kind: 'likes' | 'favorites' | 'groups' | 'all') => Promise<void>; clear: () => Promise<void>; groupsChanged: (id: string) => void;
   marks: Record<string, Partial<Pick<Work, 'liked' | 'saved'>>>; setMark: (id: string, key: 'liked' | 'saved', value: boolean) => void };
@@ -36,12 +37,14 @@ function AccountProvider({ children, account, accounts, switchAccount, addAccoun
   const { clearLibrary, duplicateCount, importCollection, mark, readState, resetLocal, undoSaved, writeState } = store;
   const [revision, setRevision] = useState(0); const [importing, setImporting] = useState(false);
   const [preferences, set] = useState(defaultPreferences); const [ready, setReady] = useState(false);
+  const [profile, setProfile] = useState<ProfileMeta>(defaultProfileMeta);
   const busy = useRef(false);
   const [epoch, setEpoch] = useState(0); const nickname = account.label;
   const [notice, setNotice] = useState<{ text: string; action?: () => void } | null>(null);
   const preferencesRef = useRef(defaultPreferences);
+  const profileRef = useRef<ProfileMeta>(defaultProfileMeta);
   const [marks, setMarks] = useState<MobileContext['marks']>({}); const markVersions = useRef(new Map<string, number>());
-  useEffect(() => { let mounted = true; void readState('preferences').then(value => { if (mounted) { preferencesRef.current = parsePreferences(value); set(preferencesRef.current); } })
+  useEffect(() => { let mounted = true; void Promise.all([readState('preferences'), readState('profile')]).then(([prefValue, profileValue]) => { if (mounted) { preferencesRef.current = parsePreferences(prefValue); set(preferencesRef.current); profileRef.current = parseProfileMeta(profileValue); setProfile(profileRef.current); } })
     .catch(() => Alert.alert('设置读取失败', '已使用默认播放设置，内容库未更改。')).finally(() => { if (mounted) setReady(true); }); return () => { mounted = false; }; }, [readState]);
   const changed = useCallback(() => setRevision(v => v + 1), []);
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(null), 6500); return () => clearTimeout(timer); }, [notice]);
@@ -58,6 +61,61 @@ function AccountProvider({ children, account, accounts, switchAccount, addAccoun
     const next = { ...preferencesRef.current, ...patch }; preferencesRef.current = next; set(next);
     try { await writeState('preferences', next); return true; } catch { Alert.alert('设置未保存', '当前设置仍有效，重启后可能恢复旧值。'); return false; }
   }, []);
+  const updateProfile = useCallback(async (patch: Partial<ProfileMeta>) => {
+    const next = parseProfileMeta(JSON.stringify({ ...profileRef.current, ...patch }));
+    profileRef.current = next; setProfile(next);
+    try { await writeState('profile', next); return true; } catch { Alert.alert('资料未保存', '当前修改仍有效，重启后可能恢复旧值。'); return false; }
+  }, [writeState]);
+  const removeOwnedProfileFile = useCallback((uri: string) => {
+    if (!uri) return;
+    try {
+      const dir = new Directory(Paths.document, 'profile');
+      const prefix = dir.uri.replace(/\/?$/, '/');
+      if (uri.startsWith(prefix)) {
+        const oldFile = new File(uri);
+        if (oldFile.exists) oldFile.delete();
+      }
+    } catch { /* Best-effort cleanup of replaced local profile asset. */ }
+  }, []);
+  const pickProfileImage = useCallback(async (slot: 'avatar' | 'background') => {
+    let tempFile: File | undefined;
+    try {
+      const selected = await DocumentPicker.getDocumentAsync({ type: 'image/*', copyToCacheDirectory: true });
+      if (selected.canceled || !selected.assets?.[0]) return false;
+      const asset = selected.assets[0];
+      tempFile = new File(asset.uri);
+      if (!tempFile.exists) throw new Error('无法读取所选图片，请重新选择。');
+      const size = Math.max(tempFile.size, asset.size ?? 0);
+      if (size > 25 * 1024 * 1024) throw new Error('图片文件过大（上限 25 MB），请选择更小的图片。');
+      const rawName = asset.name || tempFile.name || 'image.jpg';
+      const extMatch = rawName.match(/\.([a-zA-Z0-9]{2,5})$/);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
+      const dir = new Directory(Paths.document, 'profile');
+      if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+      const safeId = account.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const dest = new File(dir, `${safeId}-${slot}-${Date.now()}.${ext}`);
+      tempFile.copy(dest);
+      const key = slot === 'avatar' ? 'avatarUri' : 'backgroundUri';
+      const previousUri = profileRef.current[key];
+      const saved = await updateProfile({ [key]: dest.uri });
+      if (saved && previousUri && previousUri !== dest.uri) removeOwnedProfileFile(previousUri);
+      return saved;
+    } catch (error) {
+      Alert.alert(slot === 'avatar' ? '更换头像失败' : '更换背景失败', error instanceof Error ? error.message : '请重试。');
+      return false;
+    } finally {
+      if (tempFile?.uri.startsWith(Paths.cache.uri.replace(/\/?$/, '/'))) {
+        try { tempFile.delete(); } catch { /* Picker cache cleanup. */ }
+      }
+    }
+  }, [account.id, updateProfile, removeOwnedProfileFile]);
+  const clearProfileImage = useCallback(async (slot: 'avatar' | 'background') => {
+    const key = slot === 'avatar' ? 'avatarUri' : 'backgroundUri';
+    const previousUri = profileRef.current[key];
+    const saved = await updateProfile({ [key]: '' });
+    if (saved && previousUri) removeOwnedProfileFile(previousUri);
+    return saved;
+  }, [updateProfile, removeOwnedProfileFile]);
   const setMark = useCallback((id: string, key: 'liked' | 'saved', value: boolean) => {
     const name = `${id}:${key}`; const version = (markVersions.current.get(name) ?? 0) + 1; markVersions.current.set(name, version);
     setMarks(previous => ({ ...previous, [id]: { ...previous[id], [key]: value } }));
@@ -91,7 +149,7 @@ function AccountProvider({ children, account, accounts, switchAccount, addAccoun
       busy.current = false; setImporting(false);
     }
   }, [changed, account.label]);
-  return <Context.Provider value={{ store, accountId: account.id, accounts, switchAccount: changeAccount, addAccount: createAccount, initialTab, revision, changed, importing, pick, preferences, setPreferences, ready, marks, setMark, epoch, nickname, rename, reset, clear, groupsChanged }}>{children}
+  return <Context.Provider value={{ store, accountId: account.id, accounts, switchAccount: changeAccount, addAccount: createAccount, initialTab, revision, changed, importing, pick, preferences, setPreferences, profile, updateProfile, pickProfileImage, clearProfileImage, ready, marks, setMark, epoch, nickname, rename, reset, clear, groupsChanged }}>{children}
     {notice && <View pointerEvents="box-none" style={styles.noticeArea}><View style={styles.notice}><Text style={{ color: '#fff', flex: 1 }}>{notice.text}</Text>{notice.action && <Pressable accessibilityRole="button" onPress={notice.action} hitSlop={12}><Text style={{ color: '#ff8ca5' }}>撤销</Text></Pressable>}</View></View>}
   </Context.Provider>;
 }

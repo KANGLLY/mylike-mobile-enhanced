@@ -19,7 +19,7 @@ import type { Folder } from './local-data';
 import { meColors as c } from './me-theme';
 
 export type OpenQueue = (session: Session, scope: Scope, title: string) => void;
-export type LibraryPagerState = { page: number; enabled: boolean; list: AnimatedRef<FlatList<Work>>; offsets: SharedValue<number[]>; collapses: SharedValue<number[]>; leader: SharedValue<number>; headerY: SharedValue<number>; header: number; viewport: number; onDrag: () => void; onMetrics: (height: number) => void; onHorizontalLock: (locked: boolean) => void };
+export type LibraryPagerState = { page: number; enabled: boolean; list: AnimatedRef<FlatList<Work>>; offsets: SharedValue<number[]>; collapses: SharedValue<number[]>; leader: SharedValue<number>; headerY: SharedValue<number>; header: number; collapse?: number; viewport: number; onDrag: () => void; onMetrics: (height: number) => void; onHorizontalLock: (locked: boolean) => void };
 function Card({ work, width, last, onPress }: { work: Work; width: number; last: boolean; onPress: () => void }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [work.coverUrl]);
@@ -29,22 +29,28 @@ function Card({ work, width, last, onPress }: { work: Work; width: number; last:
     <View pointerEvents="none" style={styles.type}><Ionicons name={work.kind === 'video' ? 'play' : work.kind === 'live-gallery' ? 'radio-outline' : 'albums-outline'} color="#fff" size={14} /></View>
   </Pressable>;
 }
-export function LibraryScreen({ visible = true, onOpen, onImport, searchOnly, onBack, author, authorSecUid, onSearch, onMore, collection, pager }: {
-  visible?: boolean; onOpen: OpenQueue; onImport?: () => void; searchOnly?: boolean; onBack?: () => void; author?: string; authorSecUid?: string; onSearch?: () => void; onMore?: () => void;
-  collection?: Source; pager?: LibraryPagerState;
+export function LibraryScreen({ visible = true, onOpen, onImport, onLocalSync, searchOnly, onBack, author, authorSecUid, onSearch, onMore, collection, orderSource, pager }: {
+  visible?: boolean; onOpen: OpenQueue; onImport?: () => void; onLocalSync?: () => void; searchOnly?: boolean; onBack?: () => void; author?: string; authorSecUid?: string; onSearch?: () => void; onMore?: () => void;
+  collection?: Source; orderSource?: Scope['orderSource']; pager?: LibraryPagerState;
 }) {
-  const { width } = useWindowDimensions(); const { revision, store } = useMobile(); const { addSearch, counts, dates, folders, page, queueIds, removeSearch, searches } = store;
+  const { width } = useWindowDimensions(); const { revision, store, preferences } = useMobile(); const { addSearch, counts, dates, folders, page, queueIds, removeSearch, searches } = store;
   const [measuredWidth, setMeasuredWidth] = useState(0); const cardWidth = gridCellWidth(measuredWidth || width);
   const [localSource, setSource] = useState<Source>('all'); const source = collection ?? localSource; const [draft, setDraft] = useState(''); const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<LibraryFilter>('all'); const [period, setPeriod] = useState<PublicationPeriod>(null);
+  const [filter, setFilter] = useState<LibraryFilter>('all');
+  const order = orderSource ?? source;
+  const sort = (author || searchOnly) && order === 'all' ? 'published' : preferences.listOrder;
+  const dateLabel = sort === 'published' ? '发布时间' : order === 'likes' ? '点赞日期' : order === 'favorites' ? '收藏日期' : '点赞/收藏日期';
+  const [periods, setPeriods] = useState<Partial<Record<string, PublicationPeriod>>>({});
+  const period = periods[dateLabel] ?? null;
   const [folder, setFolder] = useState<LibraryFolder | null>(null); const [folderOpen, setFolderOpen] = useState(false); const [periodOpen, setPeriodOpen] = useState(false);
   const [terms, setTerms] = useState<string[]>([]);
   const [folderItems, setFolderItems] = useState<Folder[]>([]);
   const [rows, setRows] = useState<Work[]>([]); const [total, setTotal] = useState(0); const [totals, setTotals] = useState({ all: 0, likes: 0, favorites: 0 });
   const [loading, setLoading] = useState(false); const [error, setError] = useState(''); const [refresh, setRefresh] = useState(0); const [starting, setStarting] = useState(false);
-  const scope = useMemo<Scope>(() => ({ source, search: query, filter, period, folderId: source === 'favorites' ? folder?.id : null, author }), [source, query, filter, period, folder, author]);
+  const scope = useMemo<Scope>(() => ({ source, orderSource, order: sort, search: query, filter, period, folderId: source === 'favorites' ? folder?.id : null, author }), [source, orderSource, sort, query, filter, period, folder, author]);
+  const orderLabel = sort === 'published' ? '发布时间' : order === 'likes' ? '点赞顺序' : order === 'favorites' ? '收藏顺序' : '点赞/收藏顺序';
   const scopeKey = JSON.stringify(scope); const loaded = useRef(''); const generation = useRef(0); const more = useRef(false); const localList = useRef<FlatList<Work>>(null); const list = pager?.list ?? localList;
-  const offsets = pager?.offsets; const collapses = pager?.collapses; const leader = pager?.leader; const headerY = pager?.headerY; const pageIndex = pager?.page ?? -1; const profileHeight = (pager?.header ?? 50) - 50;
+  const offsets = pager?.offsets; const collapses = pager?.collapses; const leader = pager?.leader; const headerY = pager?.headerY; const pageIndex = pager?.page ?? -1; const profileHeight = pager?.collapse ?? Math.max(0, (pager?.header ?? 50) - 50);
   const scroll = useAnimatedScrollHandler({ onScroll: event => {
     if (!offsets || !collapses || !leader || !headerY) return; const value = Math.max(0, event.contentOffset.y); const previous = offsets.value[pageIndex];
     const next = [...offsets.value]; next[pageIndex] = value; offsets.value = next;
@@ -110,7 +116,7 @@ export function LibraryScreen({ visible = true, onOpen, onImport, searchOnly, on
       <Pressable accessibilityRole="button" accessibilityLabel={`按年月筛选，当前${publicationLabel(period)}`} accessibilityState={{ selected: Boolean(period) }} onPress={() => setPeriodOpen(true)} style={({ pressed }) => [styles.date, Boolean(period) && styles.dateSelected, pressed && styles.pressed]}>
         <Ionicons name="calendar-outline" size={15} color={period ? c.accentText : c.muted} /><Text numberOfLines={1} style={[styles.dateText, Boolean(period) && styles.dateTextSelected]}>{publicationLabel(period)}</Text>
       </Pressable></View>
-    <View style={styles.queueRow}><Text numberOfLines={1} style={styles.total}>{loading ? '正在读取…' : `${total.toLocaleString()} 条作品`}</Text><View style={styles.playActions}>
+    <View style={styles.queueRow}><Text numberOfLines={1} style={styles.total}>{loading ? '正在读取…' : `${total.toLocaleString()} 条 · ${orderLabel}`}</Text><View style={styles.playActions}>
       <Pressable accessibilityRole="button" accessibilityLabel="顺序播放" accessibilityState={{ disabled: starting || loading || !total }} disabled={starting || loading || !total} onPress={() => void open('ordered')} style={({ pressed }) => [styles.playAction, (starting || loading || !total) && styles.disabled, pressed && styles.pressed]}><Ionicons name="play-outline" size={14} color={c.secondary} /><Text style={styles.playText}>顺序播放</Text></Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel="随机播放" accessibilityState={{ disabled: starting || loading || !total }} disabled={starting || loading || !total} onPress={() => void open('shuffle')} style={({ pressed }) => [styles.playAction, styles.primaryPlay, (starting || loading || !total) && styles.disabled, pressed && styles.pressed]}><Ionicons name="shuffle" size={16} color="#fff" /><Text style={[styles.playText, styles.primaryPlayText]}>{starting ? '准备中…' : '随机播放'}</Text></Pressable>
     </View></View>
@@ -121,8 +127,8 @@ export function LibraryScreen({ visible = true, onOpen, onImport, searchOnly, on
     <Animated.FlatList ref={list} data={rows} numColumns={3} keyExtractor={item => item.id} ListHeaderComponent={head} onEndReached={() => void loadMore()} onEndReachedThreshold={1}
       initialNumToRender={15} maxToRenderPerBatch={9} windowSize={5} keyboardShouldPersistTaps="handled" onScroll={pager ? scroll : undefined} scrollEnabled={pager ? pager.enabled : true} scrollEventThrottle={16} onScrollBeginDrag={pager?.onDrag} onContentSizeChange={(_, height) => pager?.onMetrics(height)} bounces={!pager} nestedScrollEnabled contentContainerStyle={pager ? { minHeight: pager.viewport + pager.header } : undefined}
       renderItem={({ item, index }) => <Card work={item} width={cardWidth} last={index % 3 === 2} onPress={() => void open('ordered', item.id)} />}
-      ListEmptyComponent={loading ? <ActivityIndicator color="#fff" style={{ padding: 30 }} /> : <View style={styles.empty}><View style={styles.emptyIcon}><Ionicons name={query || filter !== 'all' || period || folder ? 'search-outline' : 'albums-outline'} size={30} color={c.muted} /></View><Text style={styles.emptyTitle}>{query || filter !== 'all' || period || folder ? '没有匹配的作品' : '尚无内容，先导入一份清单'}</Text>{onImport && <Button title="导入清单" selected style={styles.importButton} onPress={onImport} />}</View>} />
-    {periodOpen && <PublicationSheet scope={dateScope} loadDates={loadDates} onClose={() => setPeriodOpen(false)} onApply={value => { setPeriod(value); setPeriodOpen(false); }} />}
+      ListEmptyComponent={loading ? <ActivityIndicator color="#fff" style={{ padding: 30 }} /> : <View style={styles.empty}><View style={styles.emptyIcon}><Ionicons name={query || filter !== 'all' || period || folder ? 'search-outline' : 'albums-outline'} size={30} color={c.muted} /></View><Text style={styles.emptyTitle}>{query || filter !== 'all' || period || folder ? '没有匹配的作品' : '尚无内容，可先登录抖音更新或导入清单'}</Text>{onLocalSync && <Button title="手机本地登录并更新视频" selected style={styles.importButton} onPress={onLocalSync} />}{onImport && <Button title="导入清单" selected={!onLocalSync} style={styles.importButton} onPress={onImport} />}</View>} />
+    {periodOpen && <PublicationSheet label={dateLabel} scope={dateScope} loadDates={loadDates} onClose={() => setPeriodOpen(false)} onApply={value => { setPeriods(prev => ({ ...prev, [dateLabel]: value })); setPeriodOpen(false); }} />}
     {folderOpen && <FolderSheet manage onClose={() => setFolderOpen(false)} />}
 
 

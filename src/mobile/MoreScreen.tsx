@@ -8,7 +8,7 @@ import { useDouyinSession } from './douyin-session';
 import { useSync } from './sync-context';
 import { FolderSheet } from './FolderSheet';
 import type { OpenQueue } from './LibraryScreen';
-import { exportLikesToFile } from './export-likes';
+import { exportCollectionToFile } from './export-likes';
 import { exportSyncLogToFile } from './export-sync-log';
 import { formatSyncDiagnostic, type CaptureMode } from './sync-library';
 import { readSyncLogLines, readSyncLogText, subscribeSyncLog } from './sync-log';
@@ -23,7 +23,7 @@ export function MoreScreen({ onBack, onManage, onImport, onOpen, visible }: { on
   const { store } = useMobile();
   const { openLogin, checkLogin, openCaptureVerify } = useDouyinSession();
   const { syncing, activeTarget, progress, checkpoints, start, cancel } = useSync();
-  const [exporting, setExporting] = useState(false);
+  const [exporting, setExporting] = useState<SyncKind | null>(null);
   const [exportingLog, setExportingLog] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [logText, setLogText] = useState('');
@@ -71,15 +71,15 @@ export function MoreScreen({ onBack, onManage, onImport, onOpen, visible }: { on
       Alert.alert('分享失败', error instanceof Error ? error.message : '可直接长按上方文本框全选复制。');
     }
   };
-  const doExport = async () => {
+  const doExport = async (kind: SyncKind) => {
     if (exporting) return;
-    setExporting(true);
+    setExporting(kind);
     try {
-      const result = await exportLikesToFile(store);
-      Alert.alert('已导出', `已生成喜欢清单（${result.count} 条），选择“保存到文件”即可拷到电脑导入 PC 版。`);
+      const result = await exportCollectionToFile(store, kind);
+      Alert.alert('已导出', `已生成${kind === 'likes' ? '喜欢' : '收藏'}清单（${result.count} 条），选择“保存到文件”即可保存。`);
     } catch (error) {
       Alert.alert('导出失败', error instanceof Error ? error.message : '请稍后重试。');
-    } finally { setExporting(false); }
+    } finally { setExporting(null); }
   };
   const onUpdate = async (kind: SyncKind) => {
     if (syncing) { cancel(); return; }
@@ -107,7 +107,8 @@ export function MoreScreen({ onBack, onManage, onImport, onOpen, visible }: { on
     { label: '观看历史', icon: 'time-outline', action: () => onManage('history') },
     { label: '管理收藏夹', icon: 'folder-outline', action: () => setFolders(true) },
     { label: '导入清单', icon: 'download-outline', action: onImport },
-    { label: exporting ? '正在导出…' : '导出喜欢的作品（JSON）', icon: 'share-outline', action: () => { void doExport(); } },
+    { label: exporting === 'likes' ? '正在导出喜欢…' : '导出喜欢的作品（JSON）', icon: 'share-outline', action: () => { void doExport('likes'); } },
+    { label: exporting === 'favorites' ? '正在导出收藏…' : '导出收藏的作品（JSON）', icon: 'share-outline', action: () => { void doExport('favorites'); } },
     {
       label: syncing && (activeTarget === 'likes' || activeTarget === 'both') ? '取消更新喜欢' : '从抖音更新喜欢',
       icon: syncing && (activeTarget === 'likes' || activeTarget === 'both') ? 'close-circle-outline' : 'heart-outline',

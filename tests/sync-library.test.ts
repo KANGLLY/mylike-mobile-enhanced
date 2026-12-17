@@ -4,6 +4,7 @@ import {
   AUTO_ROTATE_SEGMENT_PAGES,
   formatSyncDiagnostic,
   formatSyncReason,
+  pageContinuity,
   syncDouyinLibrary,
   type CaptureBatchResult,
   type CapturePage,
@@ -315,6 +316,7 @@ test('full sync auto-rotates scroll segments after flushing works and keeps prog
   const events: string[] = [];
   const progress: SyncProgress[] = [];
   const checkpoints: SyncCheckpoint[] = [];
+  const batches: LibraryImport[] = [];
   const calls: Array<{ mode?: string; resumeCursor?: string | null; maxScrolls?: number; timeoutMs?: number; maxSegmentPages?: number }> = [];
   const capture = async (_kind: 'likes' | 'favorites', opts?: {
     mode?: string; resumeCursor?: string | null; maxScrolls?: number; timeoutMs?: number; maxSegmentPages?: number;
@@ -335,6 +337,7 @@ test('full sync auto-rotates scroll segments after flushing works and keeps prog
   const result = await syncDouyinLibrary(
     capture as any,
     async file => {
+      batches.push(file);
       events.push(`write:${file.works.length}:${file.works.map(work => work.id).join(',')}`);
       await Promise.resolve();
     },
@@ -353,6 +356,10 @@ test('full sync auto-rotates scroll segments after flushing works and keeps prog
   );
 
   assert.deepEqual(result, { liked: 4, saved: 0 });
+  assert.deepEqual(batches.flatMap(file => file.works.map(work => work.sourceOrder)), [0, 1, 2, 3]);
+  assert.ok(batches[0].orderRun);
+  assert.ok(batches.every(file => file.orderRun === batches[0].orderRun));
+  assert.ok(checkpoints.every(cp => cp.orderRun === batches[0].orderRun));
   assert.equal(AUTO_ROTATE_SEGMENT_PAGES, 80);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].mode, 'full');
@@ -542,4 +549,26 @@ test('sync-log ring buffer caps at 150 lines, hydrates persisted state, and noti
 
   clearSyncLog();
   assert.equal(sanitizeBodyPreview('  hello\n\tworld   test  ', 12), 'hello world');
+});
+
+test('detects a skipped second page before accepting entries or replacing the last valid checkpoint', async () => {
+  const consumed = new Set(['0']);
+  const expected = '1796974001000';
+  assert.equal(pageContinuity(null, '0', new Set()), 'next');
+  assert.equal(pageContinuity(expected, '0', consumed), 'duplicate');
+  assert.equal(pageContinuity(expected, expected, consumed), 'next');
+  assert.equal(pageContinuity(expected, '1796691971000', consumed), 'gap');
+  assert.equal(pageContinuity('9007199254740992', '9007199254740993', consumed), 'gap');
+  const saved: SyncCheckpoint[] = [];
+  const works: string[] = [];
+  await syncDouyinLibrary(async () => ({
+    pages: [{ status: 200, cursor: '0', body: page(['101', '102'], { hasMore: 1, cursor: expected }) }],
+    diagnostic: { reason: 'page_gap', nextCursor: expected, hasMore: true },
+  }), async f => { works.push(...f.works.map(w => w.id)); }, undefined, undefined, 'full', 'likes', {
+    onCheckpoint: cp => { saved.push(cp); },
+  });
+  assert.deepEqual(works, ['101', '102']);
+  assert.equal(saved[0].resumeCursor, expected);
+  assert.equal(saved[0].receivedCount, 2);
+  assert.match(formatSyncDiagnostic(saved[0].diagnostic), /不连续/);
 });
